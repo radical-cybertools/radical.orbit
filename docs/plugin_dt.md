@@ -25,9 +25,12 @@ same Python, cloudpickle and Doppelganger versions.
 
 Endpoints  
 Ordinary endpoints with the rhapsody plugin. The twins' tasks run there.
-The default plugin set loads rhapsody on `compute` and `standalone`
-endpoints only; start any other endpoint, a login-node one for example,
-with `--plugins default,rhapsody`.
+Rhapsody runs on `compute` and `standalone` endpoints only: it does not
+load on a login node, even when named in `--plugins`. For in-situ
+inference, start endpoints with `RADICAL_ORBIT_RHAPSODY_NOTIFY_WINDOW=0`
+(the default notification window adds about 250 ms to every sequential
+prediction); [Run the twin on the service](https://radicaldoppelganger.readthedocs.io/en/latest/tutorial/service/)
+shows the full endpoint setup.
 
 ## Install and start
 
@@ -52,10 +55,14 @@ radical-orbit-broker.py --plugins default,dt
 ``` python
 from radical.orbit import EndpointRuntime
 from radical.doppelganger.components import TRUTHY, DataType
+from radical.doppelganger.service import register_user_modules
 
-# MySensor is a component class from your own module; see the
-# Doppelganger service guide for writing one and shipping it
+# your own module, with MySensor in it: it is not installed on the
+# broker, so ship it by value before packaging its classes
+import my_twin
 from my_twin import MySensor
+
+register_user_modules([my_twin])
 
 READING = DataType('reading')
 
@@ -74,8 +81,9 @@ dt.unregister_session()
 
 Sessions are always persistent and outlive the client. To reattach from
 another process, keep `dt.sid` and pass it there:
-`rt.get_plugin('broker', 'dt', sid=sid)`. Only `unregister_session()`
-ends a session. The
+`rt.get_plugin('broker', 'dt', sid=sid)`. `unregister_session()` ends
+a session, and so does `dt.close()`: do not call it on a client you mean
+to reattach to. The
 [Service guide](https://radicaldoppelganger.readthedocs.io/en/latest/use/service/)
 covers every call, `create_twin` and its `wait` and `timeout` included.
 
