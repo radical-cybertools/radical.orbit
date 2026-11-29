@@ -94,19 +94,35 @@ Dragon's Batch API, which exists only in a process tree that the
 `dragon` launcher started.  Each item below is an independent failure
 mode, and most of them fail by hanging, not by exiting.
 
-**Launch through the wrapper, on a compute node.**  Start the endpoint
-inside an allocation with `radical-orbit-endpoint-wrapper.sh`, from the
-venv that has `dragonhpc` installed:
+**Launch through the wrapper, on a compute node.**  Copy the broker's
+certificate and token first (see *Getting Started*): to
+`~/.radical/orbit/broker_cert.pem` and `~/.radical/orbit/broker.token`,
+or point `$RADICAL_ORBIT_BROKER_CERT` and `$RADICAL_ORBIT_BROKER_TOKEN`
+at them.  A `wss://` URL with a self-signed certificate needs the
+pinned cert.  Then start the endpoint inside an allocation with
+`radical-orbit-endpoint-wrapper.sh`, from the venv that has `dragonhpc`
+installed:
 
     salloc -N 1 -C cpu -q interactive -t 02:00:00 -A <account>
     export RADICAL_ORBIT_BROKER_URL=wss://<broker-host>:8000
     <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name>
 
-The wrapper launches the endpoint through `dragon` when `dragon` is in
-the same venv and a Slurm allocation is present, and through plain
-Python otherwise (a login node without an allocation, or no Dragon).
-It also sets the two variables below.  If you launch `dragon` yourself,
-set them by hand.
+This recipe needs ORBIT 0.8.0 or newer, whose wrapper resolves its venv
+when it runs.  In 0.7.0 and earlier the wrapper is generated from a
+template with paths fixed when the package was built (issue #121), so
+it can point at a venv that does not exist on the machine.  There,
+launch `dragon` yourself, with the two settings below:
+
+    export PATH=<venv>/bin:$PATH
+    export SLURM_EXPORT_ENV=ALL
+    <venv>/bin/dragon <venv>/bin/radical-orbit-endpoint.py -n <endpoint-name>
+
+The wrapper launches the endpoint through `dragon` whenever `dragon` is
+installed in its venv, except on a Slurm host without an allocation
+(`sbatch` present, `SLURM_JOB_ID` unset) or a PBS host without one
+(`qsub` present, `PBS_JOBID` unset); there, and without Dragon, it runs
+plain Python.  It also sets the two variables below.  If you launch
+`dragon` yourself, set them by hand.
 
 - **The venv's `bin/` must be on `PATH`.**  Dragon's launcher starts
   `dragon-network-config-launch-helper` and `dragon-backend` through
@@ -151,12 +167,30 @@ or send their traffic through ORBIT.
 and exit: a wedged frontend keeps the job `RUNNING` for its whole
 walltime, and its stderr can be cut off mid-traceback.  Debug in an
 interactive allocation, redirect stderr to a file early (`exec 2>file`
-in a batch script), and use `srun --pty bash` with `SLURM_OVERLAP=1` to
-inspect a node of the running job.  With `dragon -m -N <n>` the endpoint
-process may run on a node other than the first one.
+in a batch script), and open a shell on a node of the running job with
+`srun --jobid=<jobid> --overlap -w <node> --pty bash`.  With
+`dragon -m -N <n>` the endpoint process may run on a node other than the
+first one.
 
-**Stopping.**  Signal the wrapper, not `dragon`: after 0.7.0 it forwards
-`TERM` to the endpoint, which releases its resources before Dragon
-tears down (0.7.0 and earlier `exec` the launcher instead).
-In a batch job, `#SBATCH --signal=B:TERM@120` signals the batch shell
-with lead time before the walltime.
+**Stopping.**  Signal the wrapper, not `dragon`.  From 0.8.0 the wrapper
+stays the parent of `dragon` and forwards `TERM` to the endpoint, which
+releases its resources before Dragon tears down.  In a batch job the
+signal has to reach the wrapper: `#SBATCH --signal=B:TERM@120` signals
+only the batch shell, with lead time before the walltime, so make the
+wrapper the job's process (`exec` it as the script's last command) or
+have the script forward the signal to it.  Without `B:`, Slurm signals
+every job step, Dragon's `srun`s included, and not the batch shell.
+
+In 0.7.0 and earlier the wrapper `exec`s `dragon`, so there is no clean
+signal path: a signal or `scancel` hits Dragon directly, the endpoint
+does not unregister, and Dragon tears down uncleanly.  Stop the endpoint
+through the broker instead, then end the job:
+
+    curl --cacert ~/.radical/orbit/broker_cert.pem -X POST \
+         -H "Authorization: Bearer $(cat ~/.radical/orbit/broker.token)" \
+         https://<broker-host>:8000/endpoint/disconnect/<endpoint-name>
+
+The broker removes the endpoint and tells it to terminate; it releases
+its resources and exits.  `--cacert` checks the host name; a
+self-signed development certificate issued for another name fails that
+check.
