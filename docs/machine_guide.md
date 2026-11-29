@@ -130,8 +130,8 @@ plain Python.  It also sets the two variables below.  If you launch
 - **`SLURM_EXPORT_ENV=ALL`.**  A job submitted with `--export=NONE`
   (deliberately, or by a facility API) stamps `SLURM_EXPORT_ENV=NONE`
   into the job, and every inner `srun` then scrubs its environment:
-  Dragon's helpers lose the `PATH` above.  At NERSC, `--export=NONE`
-  also implies `--get-user-env`, so it is not a clean environment.
+  Dragon's helpers lose the `PATH` above.  `--export=NONE` also
+  implies `--get-user-env` in Slurm, so it is not a clean environment.
 
 **Python 3.12.0 does not work.**  A CPython regression in exactly 3.12.0
 (gh-112358, fixed in 3.12.1) breaks `struct.Struct` subclasses, and
@@ -157,11 +157,13 @@ venv's or conda env's own libraries; the endpoint registers, and the
 Dragon engine build then hangs until the client's session times out.
 
 **Task code and Dragon's multiprocessing.**  Under Dragon, stdlib
-`multiprocessing` is replaced: `multiprocessing.Pipe` is `None` under
-`dragon -s`, and a stdlib `ThreadPool` (joblib and scikit-learn with
-`n_jobs != 1`) lands in Dragon's pool.  Task bodies that spawn their own
-process pools or ZMQ broker processes fail there; run them sequentially
-or send their traffic through ORBIT.
+`multiprocessing` is Dragon's: its processes, pools and pipes, and even
+`multiprocessing.pool.ThreadPool`, which has been seen landing in
+Dragon's pool.  `multiprocessing.Pipe` is `None` under `dragon -s`.
+Task bodies that start process pools, thread pools from
+`multiprocessing`, or ZMQ broker processes can fail there; scikit-learn
+with `n_jobs != 1` did in a tested deployment.  Run such code
+sequentially, or send its traffic through ORBIT.
 
 **Debugging a hang.**  Dragon tends to crash and hang rather than crash
 and exit: a wedged frontend keeps the job `RUNNING` for its whole
@@ -176,21 +178,39 @@ first one.
 stays the parent of `dragon` and forwards `TERM` to the endpoint, which
 releases its resources before Dragon tears down.  In a batch job the
 signal has to reach the wrapper: `#SBATCH --signal=B:TERM@120` signals
-only the batch shell, with lead time before the walltime, so make the
-wrapper the job's process (`exec` it as the script's last command) or
-have the script forward the signal to it.  Without `B:`, Slurm signals
-every job step, Dragon's `srun`s included, and not the batch shell.
+only the batch shell, with lead time before the walltime.  Make the
+wrapper the job's process by `exec`ing it as the script's last command:
+
+    #SBATCH --signal=B:TERM@120
+    export RADICAL_ORBIT_BROKER_URL=wss://<broker-host>:8000
+    exec <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name>
+
+If the script must do more after the endpoint ends, run the wrapper in
+the background and forward the signal.  A shell runs a trap only after
+its foreground child exits, so a foreground wrapper would never see it:
+
+    <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name> &
+    pid=$!
+    trap 'kill -TERM $pid' TERM
+    wait $pid       # returns early when the signal arrives
+    wait $pid       # waits for the endpoint to finish
+
+Without `B:`, Slurm signals every job step, Dragon's `srun`s included,
+and not the batch shell.
 
 In 0.7.0 and earlier the wrapper `exec`s `dragon`, so there is no clean
 signal path: a signal or `scancel` hits Dragon directly, the endpoint
 does not unregister, and Dragon tears down uncleanly.  Stop the endpoint
 through the broker instead, then end the job:
 
-    curl --cacert ~/.radical/orbit/broker_cert.pem -X POST \
-         -H "Authorization: Bearer $(cat ~/.radical/orbit/broker.token)" \
-         https://<broker-host>:8000/endpoint/disconnect/<endpoint-name>
+    curl --cacert "${RADICAL_ORBIT_BROKER_CERT:-$HOME/.radical/orbit/broker_cert.pem}" \
+         -H "Authorization: Bearer ${RADICAL_ORBIT_BROKER_TOKEN:-$(cat "$HOME/.radical/orbit/broker.token")}" \
+         -X POST https://<broker-host>:8000/endpoint/disconnect/<endpoint-name>
 
 The broker removes the endpoint and tells it to terminate; it releases
-its resources and exits.  `--cacert` checks the host name; a
-self-signed development certificate issued for another name fails that
-check.
+its resources and exits.  Unlike ORBIT, `curl` checks that the
+certificate names the host it connects to.  Issue the certificate for
+the name you connect to, or connect by the certificate's name and map it
+to the broker's address: replace the URL with
+`https://<cert-name>:8000/...` and add
+`--resolve <cert-name>:8000:<broker-ip>`.
