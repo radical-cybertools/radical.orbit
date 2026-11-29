@@ -95,10 +95,11 @@ Dragon's Batch API, which exists only in a process tree that the
 mode, and most of them fail by hanging, not by exiting.
 
 **Launch through the wrapper, on a compute node.**  Copy the broker's
-certificate and token first (see *Getting Started*): to
-`~/.radical/orbit/broker_cert.pem` and `~/.radical/orbit/broker.token`,
-or point `$RADICAL_ORBIT_BROKER_CERT` and `$RADICAL_ORBIT_BROKER_TOKEN`
-at them.  A `wss://` URL with a self-signed certificate needs the
+certificate and token first (see *Getting Started*), to
+`~/.radical/orbit/broker_cert.pem` and `~/.radical/orbit/broker.token`.
+Elsewhere, point `$RADICAL_ORBIT_BROKER_CERT` at the certificate file;
+`$RADICAL_ORBIT_BROKER_TOKEN` takes the token's value, not a path
+(`export RADICAL_ORBIT_BROKER_TOKEN=$(cat <token-file>)`).  A `wss://` URL with a self-signed certificate needs the
 pinned cert.  Then start the endpoint inside an allocation with
 `radical-orbit-endpoint-wrapper.sh`, from the venv that has `dragonhpc`
 installed:
@@ -108,7 +109,8 @@ installed:
     <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name>
 
 This recipe needs ORBIT 0.8.0 or newer, whose wrapper resolves its venv
-when it runs.  In 0.7.0 and earlier the wrapper is generated from a
+when it runs.  At the time of writing 0.8.0 is available from source
+only (the `devel` branch); PyPI has 0.7.0.  In 0.7.0 and earlier the wrapper is generated from a
 template with paths fixed when the package was built (issue #121), so
 it can point at a venv that does not exist on the machine.  There,
 launch `dragon` yourself, with the two settings below:
@@ -149,8 +151,8 @@ registers.  Use it only to debug a startup that is already broken.
 **Keep the venv on `/pscratch`, not on `/global/homes`.**  Imports from
 a home-filesystem venv take several times longer per node, and Dragon
 bring-up from there slows down with the node count until it does not
-complete at all (seen from 8 nodes up).  Keep the checkout and the
-credentials there too.
+complete at all (seen from 8 nodes up).  Keep the checkout there too;
+the credentials can stay in `~/.radical/orbit/`.
 
 **Do not prepend `/usr/lib64` to `LD_LIBRARY_PATH`.**  It shadows the
 venv's or conda env's own libraries; the endpoint registers, and the
@@ -203,8 +205,9 @@ signal path: a signal or `scancel` hits Dragon directly, the endpoint
 does not unregister, and Dragon tears down uncleanly.  Stop the endpoint
 through the broker instead, then end the job:
 
+    token=${RADICAL_ORBIT_BROKER_TOKEN:-$(cat "$HOME/.radical/orbit/broker.token")}
     curl --cacert "${RADICAL_ORBIT_BROKER_CERT:-$HOME/.radical/orbit/broker_cert.pem}" \
-         -H "Authorization: Bearer ${RADICAL_ORBIT_BROKER_TOKEN:-$(cat "$HOME/.radical/orbit/broker.token")}" \
+         -H "Authorization: Bearer ${token:?set the broker token}" \
          -X POST https://<broker-host>:8000/endpoint/disconnect/<endpoint-name>
 
 The broker removes the endpoint and tells it to terminate; it releases
