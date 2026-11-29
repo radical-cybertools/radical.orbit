@@ -47,8 +47,15 @@ described in [Install](https://radicaldoppelganger.readthedocs.io/en/latest/tuto
 Load the plugin next to the defaults:
 
 ``` bash
-radical-orbit-broker.py --plugins default,dt
+export RADICAL_ORBIT_BROKER_URL=https://localhost:8000
+DT_STREAM_BACKEND=orbit radical-orbit-broker.py --plugins default,dt
 ```
+
+Every process, the broker included, needs `RADICAL_ORBIT_BROKER_URL`.
+`DT_STREAM_BACKEND=orbit` carries the twins' streams over the broker's
+authenticated connection; see
+[Choosing a data plane](https://radicaldoppelganger.readthedocs.io/en/latest/use/data-plane/)
+and [Run the twin on the service](https://radicaldoppelganger.readthedocs.io/en/latest/tutorial/service/).
 
 ## Client API
 
@@ -80,8 +87,18 @@ dt.unregister_session()
 ```
 
 Sessions are always persistent and outlive the client. To reattach from
-another process, keep `dt.sid` and pass it there:
-`rt.get_plugin('broker', 'dt', sid=sid)`. `unregister_session()` ends
+another process, keep `dt.sid` and pass it there. That process must
+import the client first: a client-only `EndpointRuntime` does not
+discover plugins, and `get_plugin` raises `plugin class for 'dt' not
+found` without it:
+
+``` python
+import radical.doppelganger.service          # registers the dt plugin
+
+dt = rt.get_plugin('broker', 'dt', sid=sid)
+```
+
+`unregister_session()` ends
 a session, and so does `dt.close()`: do not call it on a client you mean
 to reattach to. The
 [Service guide](https://radicaldoppelganger.readthedocs.io/en/latest/use/service/)
