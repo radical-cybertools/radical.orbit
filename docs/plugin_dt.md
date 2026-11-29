@@ -37,12 +37,14 @@ shows the full endpoint setup.
 Install the package with its `service` extra on the broker host and on
 every client:
 
+The package is not on PyPI yet: until its first release, install from
+pinned commits as described in
+[Install](https://radicaldoppelganger.readthedocs.io/en/latest/tutorial/install/).
+From the release on:
+
 ``` bash
 pip install "radical.doppelganger[service]"
 ```
-
-Until the first release is on PyPI, install from pinned commits as
-described in [Install](https://radicaldoppelganger.readthedocs.io/en/latest/tutorial/install/).
 
 Load the plugin next to the defaults:
 
@@ -94,7 +96,11 @@ found` without it:
 
 ``` python
 import radical.doppelganger.service          # registers the dt plugin
+from radical.orbit import EndpointRuntime
 
+sid = ...                                     # dt.sid, saved by the first process
+rt = EndpointRuntime()
+rt.start(wait=True)
 dt = rt.get_plugin('broker', 'dt', sid=sid)
 ```
 
