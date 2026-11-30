@@ -99,8 +99,9 @@ certificate and token first (see *Getting Started*), to
 `~/.radical/orbit/broker_cert.pem` and `~/.radical/orbit/broker.token`.
 Elsewhere, point `$RADICAL_ORBIT_BROKER_CERT` at the certificate file;
 `$RADICAL_ORBIT_BROKER_TOKEN` takes the token's value, not a path
-(`export RADICAL_ORBIT_BROKER_TOKEN=$(cat <token-file>)`).  A `wss://` URL with a self-signed certificate needs the
-pinned cert.  Then start the endpoint inside an allocation with
+(`export RADICAL_ORBIT_BROKER_TOKEN=$(cat <token-file>)`).  A `wss://`
+URL with a self-signed certificate needs the pinned cert.  Then start
+the endpoint inside an allocation with
 `radical-orbit-endpoint-wrapper.sh`, from the venv that has `dragonhpc`
 installed:
 
@@ -110,9 +111,10 @@ installed:
 
 This recipe needs ORBIT 0.8.0 or newer, whose wrapper resolves its venv
 when it runs.  At the time of writing 0.8.0 is available from source
-only (the `devel` branch); PyPI has 0.7.0.  In 0.7.0 and earlier the wrapper is generated from a
-template with paths fixed when the package was built (issue #121), so
-it can point at a venv that does not exist on the machine.  There,
+only (the `devel` branch); PyPI has 0.7.0.  In 0.7.0 and earlier the
+wrapper is generated from a template with paths fixed when the package
+was built (issue #121), so it can point at a venv that does not exist
+on the machine.  There,
 launch `dragon` yourself, with the two settings below:
 
     export PATH=<venv>/bin:$PATH
@@ -183,6 +185,7 @@ signal has to reach the wrapper: `#SBATCH --signal=B:TERM@120` signals
 only the batch shell, with lead time before the walltime.  Make the
 wrapper the job's process by `exec`ing it as the script's last command:
 
+    #!/bin/bash
     #SBATCH --signal=B:TERM@120
     export RADICAL_ORBIT_BROKER_URL=wss://<broker-host>:8000
     exec <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name>
@@ -191,11 +194,18 @@ If the script must do more after the endpoint ends, run the wrapper in
 the background and forward the signal.  A shell runs a trap only after
 its foreground child exits, so a foreground wrapper would never see it:
 
+    #!/bin/bash
+    #SBATCH --signal=B:TERM@120
+    export RADICAL_ORBIT_BROKER_URL=wss://<broker-host>:8000
+    trap 'kill -TERM $pid' TERM
     <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name> &
     pid=$!
-    trap 'kill -TERM $pid' TERM
-    wait $pid       # returns early when the signal arrives
-    wait $pid       # waits for the endpoint to finish
+    wait $pid; rc=$?
+    if [ $rc -gt 128 ]; then        # interrupted by the signal
+        wait $pid; rc=$?            # let the endpoint finish
+    fi
+    # ... whatever comes after the endpoint ...
+    exit $rc
 
 Without `B:`, Slurm signals every job step, Dragon's `srun`s included,
 and not the batch shell.
@@ -211,8 +221,10 @@ through the broker instead, then end the job:
          -X POST https://<broker-host>:8000/endpoint/disconnect/<endpoint-name>
 
 The broker removes the endpoint and tells it to terminate; it releases
-its resources and exits.  Unlike ORBIT, `curl` checks that the
-certificate names the host it connects to.  Issue the certificate for
+its resources and exits.  ORBIT's own connections do not check the
+host name when a certificate is pinned, since the pinned certificate is
+their only trust root; `curl` always checks that the certificate names
+the host it connects to.  Issue the certificate for
 the name you connect to, or connect by the certificate's name and map it
 to the broker's address: replace the URL with
 `https://<cert-name>:8000/...` and add
