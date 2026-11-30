@@ -112,6 +112,7 @@ nav:
       - Globus Plugin: plugin_globus.md
       - Queue Info Plugin: plugin_queue_info.md
       - IRI Plugins: plugin_iri.md
+      - Digital Twin Plugin: plugin_dt.md
   - Reference:
       - REST API: rest_api.md
       - Machine Guide: machine_guide.md
