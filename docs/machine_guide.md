@@ -119,7 +119,6 @@ launch `dragon` yourself, with the two settings below:
 
     export PATH=<venv>/bin:$PATH
     export SLURM_EXPORT_ENV=ALL
-    export PYTHONPATH=$(<venv>/bin/python3 -c 'import sysconfig; p = sysconfig.get_paths(); print(p["purelib"] + ":" + p["platlib"])')${PYTHONPATH:+:$PYTHONPATH}
     <venv>/bin/dragon <venv>/bin/radical-orbit-endpoint.py -n <endpoint-name>
 
 The wrapper launches the endpoint through `dragon` whenever `dragon` is
@@ -182,12 +181,10 @@ first one.
 
 **Stopping.**  Signal the wrapper, not `dragon`.  From 0.8.0 the wrapper
 stays the parent of `dragon` and forwards `TERM` to the endpoint, which
-releases its resources before Dragon tears down.  The forwarding finds
-the endpoint through a pid file in the node-local `$TMPDIR` (or `/tmp`),
-so it works only when the endpoint runs on the wrapper's node; with
-`dragon -m -N <n>` it may not (see *Debugging a hang*), and then the
-broker disconnect below, or a `TERM` sent to the endpoint process on its
-own node, is the way to stop it.  In a batch job the
+releases its resources before Dragon tears down.  This works only when the
+endpoint runs on the wrapper's node: on a multi-node run
+(`dragon -m -N <n>`) a `TERM` to the wrapper does nothing, so stop the
+endpoint with the broker disconnect below instead.  In a batch job the
 signal has to reach the wrapper: `#SBATCH --signal=B:TERM@120` signals
 only the batch shell, with lead time before the walltime.  Make the
 wrapper the job's process by `exec`ing it as the script's last command:
@@ -197,9 +194,6 @@ wrapper the job's process by `exec`ing it as the script's last command:
     #SBATCH --signal=B:TERM@120
     export RADICAL_ORBIT_BROKER_URL=wss://<broker-host>:8000
     exec <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name>
-
-The broker URL may be given as `https://` or `wss://`: the runtime
-treats both the same.
 
 Keep the `exec` as the script's last command.  Work that has to run
 after the endpoint ends belongs in a second job submitted with
