@@ -125,7 +125,8 @@ The wrapper launches the endpoint through `dragon` whenever `dragon` is
 installed in its venv, except on a Slurm host without an allocation
 (`sbatch` present, `SLURM_JOB_ID` unset) or a PBS host without one
 (`qsub` present, `PBS_JOBID` unset); there, and without Dragon, it runs
-plain Python.  It also sets the two variables below.  If you launch
+plain Python.  It also sets the two variables below (`SLURM_EXPORT_ENV`
+only inside a Slurm allocation).  If you launch
 `dragon` yourself, set them by hand.
 
 - **The venv's `bin/` must be on `PATH`.**  Dragon's launcher starts
@@ -197,35 +198,49 @@ its foreground child exits, so a foreground wrapper would never see it:
     #!/bin/bash
     #SBATCH --signal=B:TERM@120
     export RADICAL_ORBIT_BROKER_URL=wss://<broker-host>:8000
-    trap 'kill -TERM $pid' TERM
+    pid= got=
+    trap 'got=1; [ -n "$pid" ] && kill -TERM "$pid"' TERM
     <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name> &
     pid=$!
-    wait $pid; rc=$?
-    if [ $rc -gt 128 ]; then        # interrupted by the signal
-        wait $pid; rc=$?            # let the endpoint finish
+    wait "$pid"; rc=$?
+    if [ -n "$got" ]; then          # the signal interrupted the wait:
+        wait "$pid"; rc=$?          # let the endpoint finish
     fi
     # ... whatever comes after the endpoint ...
     exit $rc
 
 Without `B:`, Slurm signals every job step, Dragon's `srun`s included,
-and not the batch shell.
+and not the batch shell.  To stop a job early the same way, signal its
+batch shell: `scancel --batch --signal=TERM <jobid>`.  A plain
+`scancel <jobid>` signals every process of the job at once: the
+endpoint does not unregister (the broker drops it only when its
+heartbeat times out), and killing Dragon's `srun` steps under it can
+leave its backend steps orphaned.
 
-In 0.7.0 and earlier the wrapper `exec`s `dragon`, so there is no clean
-signal path: a signal or `scancel` hits Dragon directly, the endpoint
-does not unregister, and Dragon tears down uncleanly.  Stop the endpoint
-through the broker instead, then end the job:
+In 0.7.0 and earlier the wrapper `exec`s `dragon`, so a signal to the
+job or to the wrapper hits Dragon directly, with the effects above.
+Signal the endpoint's Python process alone instead: it handles `TERM`
+by stopping its runtime, which unregisters it, and exits, and Dragon
+then ends.  Find it from a shell on the job's node (see *Debugging a
+hang*); `dragon`'s own command line names the endpoint script too, so
+pick the Python process, not the launcher.
+
+The broker can also disconnect an endpoint:
 
     token=${RADICAL_ORBIT_BROKER_TOKEN:-$(cat "$HOME/.radical/orbit/broker.token")}
     curl --cacert "${RADICAL_ORBIT_BROKER_CERT:-$HOME/.radical/orbit/broker_cert.pem}" \
          -H "Authorization: Bearer ${token:?set the broker token}" \
          -X POST https://<broker-host>:8000/endpoint/disconnect/<endpoint-name>
 
-The broker removes the endpoint and tells it to terminate; it releases
-its resources and exits.  ORBIT's own connections do not check the
-host name when a certificate is pinned, since the pinned certificate is
-their only trust root; `curl` always checks that the certificate names
-the host it connects to.  Issue the certificate for
-the name you connect to, or connect by the certificate's name and map it
-to the broker's address: replace the URL with
-`https://<cert-name>:8000/...` and add
+The broker removes the endpoint and tells it to terminate.  From 0.8.0
+the endpoint then releases its resources and exits.  In 0.7.0 it only
+closes its connection: it is unregistered, but the process and Dragon
+keep running, and the job still has to be ended as above.
+
+ORBIT's own connections do not check the host name when a certificate
+is pinned, since the pinned certificate is their only trust root;
+`curl` always checks that the certificate names the host it connects
+to.  Issue the certificate for the name you connect to, or connect by
+the certificate's name and map it to the broker's address: replace the
+URL with `https://<cert-name>:8000/...` and add
 `--resolve <cert-name>:8000:<broker-ip>`.
