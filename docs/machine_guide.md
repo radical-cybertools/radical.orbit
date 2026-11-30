@@ -119,6 +119,7 @@ launch `dragon` yourself, with the two settings below:
 
     export PATH=<venv>/bin:$PATH
     export SLURM_EXPORT_ENV=ALL
+    export PYTHONPATH=$(<venv>/bin/python3 -c 'import sysconfig; p = sysconfig.get_paths(); print(p["purelib"] + ":" + p["platlib"])')${PYTHONPATH:+:$PYTHONPATH}
     <venv>/bin/dragon <venv>/bin/radical-orbit-endpoint.py -n <endpoint-name>
 
 The wrapper launches the endpoint through `dragon` whenever `dragon` is
@@ -181,12 +182,18 @@ first one.
 
 **Stopping.**  Signal the wrapper, not `dragon`.  From 0.8.0 the wrapper
 stays the parent of `dragon` and forwards `TERM` to the endpoint, which
-releases its resources before Dragon tears down.  In a batch job the
+releases its resources before Dragon tears down.  The forwarding finds
+the endpoint through a pid file in the node-local `$TMPDIR` (or `/tmp`),
+so it works only when the endpoint runs on the wrapper's node; with
+`dragon -m -N <n>` it may not (see *Debugging a hang*), and then the
+broker disconnect below, or a `TERM` sent to the endpoint process on its
+own node, is the way to stop it.  In a batch job the
 signal has to reach the wrapper: `#SBATCH --signal=B:TERM@120` signals
 only the batch shell, with lead time before the walltime.  Make the
 wrapper the job's process by `exec`ing it as the script's last command:
 
     #!/bin/bash
+    #SBATCH -N 1 -C cpu -q regular -t 02:00:00 -A <account>
     #SBATCH --signal=B:TERM@120
     export RADICAL_ORBIT_BROKER_URL=wss://<broker-host>:8000
     exec <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name>
@@ -203,9 +210,10 @@ foreground child exits, and every extra signal interrupts its `wait`).
 Without `B:`, Slurm signals every job step, Dragon's `srun`s included,
 and not the batch shell.  To stop a job early the same way, signal its
 batch shell: `scancel --batch --signal=TERM <jobid>`.  A plain
-`scancel <jobid>` signals every process of the job at once: the
-endpoint does not unregister (the broker drops it only when its
-heartbeat times out), and killing Dragon's `srun` steps under it can
+`scancel <jobid>` signals every process of the job at once: whether the
+endpoint still unregisters then depends on its own `TERM` handling
+racing Dragon's teardown (if it loses, the broker drops it only when
+its heartbeat times out), and killing Dragon's `srun` steps under it can
 leave its backend steps orphaned.
 
 In 0.7.0 and earlier the wrapper `exec`s `dragon`, so a signal to the
