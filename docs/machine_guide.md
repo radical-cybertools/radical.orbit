@@ -91,8 +91,8 @@ The token lives only in broker process memory and is dropped on
 A rhapsody endpoint whose sessions use a Dragon backend (`dragon_v3`)
 must run inside a Dragon runtime: rhapsody's Dragon backend drives
 Dragon's Batch API, which exists only in a process tree that the
-`dragon` launcher started.  Each item below is an independent failure
-mode, and most of them fail by hanging, not by exiting.
+`dragon` launcher started.  Each item below is an independent pitfall
+or procedure; most of the pitfalls fail by hanging, not by exiting.
 
 **Launch through the wrapper, on a compute node.**  Copy the broker's
 certificate and token first (see *Getting Started*), to
@@ -191,23 +191,14 @@ wrapper the job's process by `exec`ing it as the script's last command:
     export RADICAL_ORBIT_BROKER_URL=wss://<broker-host>:8000
     exec <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name>
 
-If the script must do more after the endpoint ends, run the wrapper in
-the background and forward the signal.  A shell runs a trap only after
-its foreground child exits, so a foreground wrapper would never see it:
+The broker URL may be given as `https://` or `wss://`: the runtime
+treats both the same.
 
-    #!/bin/bash
-    #SBATCH --signal=B:TERM@120
-    export RADICAL_ORBIT_BROKER_URL=wss://<broker-host>:8000
-    pid= got=
-    trap 'got=1; [ -n "$pid" ] && kill -TERM "$pid"' TERM
-    <venv>/bin/radical-orbit-endpoint-wrapper.sh -n <endpoint-name> &
-    pid=$!
-    wait "$pid"; rc=$?
-    if [ -n "$got" ]; then          # the signal interrupted the wait:
-        wait "$pid"; rc=$?          # let the endpoint finish
-    fi
-    # ... whatever comes after the endpoint ...
-    exit $rc
+Keep the `exec` as the script's last command.  Work that has to run
+after the endpoint ends belongs in a second job submitted with
+`--dependency=afterany:<jobid>`: forwarding the signal from a shell that
+keeps running is easy to get wrong (a shell runs a trap only after its
+foreground child exits, and every extra signal interrupts its `wait`).
 
 Without `B:`, Slurm signals every job step, Dragon's `srun`s included,
 and not the batch shell.  To stop a job early the same way, signal its
