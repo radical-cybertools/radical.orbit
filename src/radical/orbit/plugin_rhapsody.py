@@ -424,23 +424,28 @@ class RhapsodySession(PluginSession):
                 if self._closing:
                     # closed while the backends were created
                     raise RuntimeError("session closed during initialization")
+            except BaseException as e:
+                # a backend failed to build (e.g. a bad kwarg), the session
+                # closed, or init was cancelled: release the ones started.
+                # Unblock waiters first: a cancel during the shielded
+                # release would skip the outer handler.
+                self._init_error = ("session initialization cancelled"
+                                    if isinstance(e, asyncio.CancelledError)
+                                    else str(e))
+                self._init_ready.set()
+                await asyncio.shield(self._release_backends(backends))
+                raise
 
-                # Offload the blocking ``rh.Session`` construction to a worker
-                # thread (the established ``_prepare_batch`` offload pattern)
-                # so it keeps the work loop responsive during init.
+            # Offload the blocking ``rh.Session`` construction to a worker
+            # thread (the established ``_prepare_batch`` offload pattern) so it
+            # keeps the work loop responsive to other requests during init.
+            # A failed build releases the backends; a cancel leaves them to
+            # the still running thread's session (as before).
+            try:
                 rh_session = await asyncio.to_thread(
                     rh.Session, backends=backends, uid=self._sid)
-            except BaseException as e:
-                # a backend or the rhapsody session failed to build (e.g. a
-                # bad kwarg), the session closed, or init was cancelled:
-                # release the backends no rhapsody session owns
-                if isinstance(e, asyncio.CancelledError):
-                    # the outer handler does not see it, so unblock waiters
-                    # here (as the telemetry branch does), before the
-                    # release a second cancel may cut short
-                    self._init_error = "session initialization cancelled"
-                    self._init_ready.set()
-                await asyncio.shield(self._release_backends(backends))
+            except Exception:
+                await self._release_backends(backends)
                 raise
 
             if self._closing:
@@ -2596,7 +2601,11 @@ class PluginRhapsody(Plugin):
                 "error":  str(e),
             }, session=sid)
         except asyncio.CancelledError:
-            # tell a client waiting on SSE, instead of its init timeout
+            # unblock waiters and tell a client waiting on SSE, instead of
+            # their timeouts (initialize sets these only on some paths)
+            if not session._init_ready.is_set():
+                session._init_error = "session initialization cancelled"
+                session._init_ready.set()
             self._dispatch_notify("session_status", {
                 "sid":    sid,
                 "status": "failed",

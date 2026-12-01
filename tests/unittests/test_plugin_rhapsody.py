@@ -426,6 +426,7 @@ async def test_cancelled_init_notifies_failed():
     assert sent == [("session_status", {
         "sid": "s1", "status": "failed",
         "error": "session initialization cancelled"})]
+    session._init_ready.set.assert_called_once()
 
 
 def test_backend_kwargs_not_shared_between_sessions(monkeypatch):
