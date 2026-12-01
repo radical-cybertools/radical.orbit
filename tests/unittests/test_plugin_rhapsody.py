@@ -234,6 +234,109 @@ def test_register_session_backends_must_be_list():
     assert resp.status_code == 400
 
 
+_WPN = {"dragon_v3": {"batch_kwargs": {"workers_per_node": 8}}}
+
+
+def test_register_session_backend_kwargs_reach_session(monkeypatch):
+    '''`backend_kwargs` from the request land on the session.'''
+    monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', raising=False)
+    _, plugin, client = _make_plugin()
+    resp = client.post(f"{plugin.namespace}/register_session",
+                       json={"backends": ["dragon_v3"],
+                             "backend_kwargs": _WPN})
+    assert resp.status_code == 200
+    assert plugin._sessions[resp.json()['sid']].backend_kwargs == _WPN
+
+
+def test_register_session_backend_kwargs_default_backend(monkeypatch):
+    '''Without `backends`, kwargs for the default backend are accepted.'''
+    monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND', raising=False)
+    monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', raising=False)
+    _, plugin, client = _make_plugin()
+    resp = client.post(f"{plugin.namespace}/register_session",
+                       json={"backend_kwargs": _WPN})
+    assert resp.status_code == 200
+    assert plugin._sessions[resp.json()['sid']].backend_kwargs == _WPN
+
+
+def test_register_session_backend_kwargs_env_default(monkeypatch):
+    '''The env default applies; a request entry replaces it per backend.'''
+    monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', json.dumps(
+        {"dragon_v3": {"batch_kwargs": {"workers_per_node": 4}},
+         "concurrent": {"max_workers": 2}}))
+    _, plugin, client = _make_plugin()
+
+    resp = client.post(f"{plugin.namespace}/register_session")
+    sess = plugin._sessions[resp.json()['sid']]
+    assert sess.backend_kwargs["dragon_v3"] == \
+        {"batch_kwargs": {"workers_per_node": 4}}
+
+    resp = client.post(f"{plugin.namespace}/register_session",
+                       json={"backend_kwargs": _WPN})
+    sess = plugin._sessions[resp.json()['sid']]
+    assert sess.backend_kwargs == {**_WPN, "concurrent": {"max_workers": 2}}
+
+
+@pytest.mark.parametrize('value', [
+    "workers_per_node=8",
+    ["dragon_v3"],
+    {"dragon_v3": 8},
+    {"concurrent": {"max_workers": 2}},       # backend not started
+])
+def test_register_session_backend_kwargs_rejected(monkeypatch, value):
+    monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', raising=False)
+    _, plugin, client = _make_plugin()
+    resp = client.post(f"{plugin.namespace}/register_session",
+                       json={"backends": ["dragon_v3"],
+                             "backend_kwargs": value})
+    assert resp.status_code == 400
+    assert 'backend_kwargs' in resp.json()['detail']
+    assert not plugin._sessions
+
+
+@pytest.mark.parametrize('raw', ['{not json', '[1, 2]', '{"dragon_v3": 8}'])
+def test_register_session_backend_kwargs_bad_env(monkeypatch, raw):
+    '''An invalid env default fails the registration, naming the variable.'''
+    monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', raw)
+    _, plugin, client = _make_plugin()
+    resp = client.post(f"{plugin.namespace}/register_session")
+    assert resp.status_code == 500
+    assert 'RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS' in resp.json()['detail']
+    assert not plugin._sessions
+
+
+@pytest.mark.asyncio
+async def test_default_session_uses_env_backend_kwargs(monkeypatch):
+    monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS',
+                       json.dumps(_WPN))
+    _, plugin, _ = _make_plugin()
+    with patch.object(PluginRhapsody, '_init_session', new_callable=AsyncMock):
+        session = await plugin._ensure_default_session()
+    assert session.backend_kwargs == _WPN
+
+
+@pytest.mark.asyncio
+async def test_initialize_passes_backend_kwargs(monkeypatch):
+    '''initialize() hands each backend its own kwargs (none: no kwargs).'''
+    from radical.orbit import plugin_rhapsody as prh
+
+    get_backend = MagicMock(return_value=MagicMock(spec=[]))
+    monkeypatch.setattr(prh.rh, 'get_backend', get_backend)
+    monkeypatch.setattr(prh.rh, 'Session',
+                        MagicMock(return_value=MagicMock(spec=[])))
+    monkeypatch.setattr(prh, '_telemetry_available', lambda: False)
+
+    sess = RhapsodySession('sess.kw', backend_names=['dragon_v3', 'other'],
+                           backend_kwargs=_WPN)
+    await _REAL_INITIALIZE(sess)
+
+    assert sess._init_error is None
+    assert get_backend.call_args_list == [
+        (('dragon_v3',), {"batch_kwargs": {"workers_per_node": 8}}),
+        (('other',), {}),
+    ]
+
+
 def test_register_session_sid_collision_mints_unique(monkeypatch):
     '''Minting a fresh sid loops until it does not collide with a live one.'''
     import radical.orbit.plugin_rhapsody as rmod
@@ -2988,6 +3091,21 @@ def test_register_session_other_ready_does_not_unblock():
     client = _client_registering_as("s-b", [(0, {"sid": "s-a", "status": "ready"})])
     with pytest.raises(RuntimeError, match="timed out"):
         client.register_session(init_timeout=0.5)
+
+
+def test_register_session_sends_backend_kwargs(join_timers):
+    """The client puts `backend_kwargs` into the register_session body."""
+    client = _client_registering_as("s-b", [
+        (0.05, {"sid": "s-b", "status": "ready"}),
+    ])
+    sent = []
+    post = client._http.post
+    client._http.post = lambda url, json=None: (sent.append(json),
+                                                post(url, json=json))[1]
+    client.register_session(backends=["dragon_v3"], init_timeout=5,
+                            backend_kwargs=_WPN)
+    assert sent[0]["backends"]       == ["dragon_v3"]
+    assert sent[0]["backend_kwargs"] == _WPN
 
 
 def test_register_session_sidless_status_accepted(join_timers):

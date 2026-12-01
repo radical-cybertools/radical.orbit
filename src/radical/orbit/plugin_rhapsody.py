@@ -120,6 +120,25 @@ import msgpack
 from . import _prof as rprof
 
 
+BACKEND_KWARGS_ENV = 'RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS'
+
+
+def _check_backend_kwargs(value, what: str) -> dict[str, dict]:
+    """Return *value* if it maps backend names to keyword dicts.
+
+    Raises ``ValueError`` naming *what* (the request field or env var)
+    otherwise.  ``None`` is an empty map.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(
+            isinstance(k, str) and isinstance(v, dict)
+            for k, v in value.items()):
+        raise ValueError(f"{what} must map backend names to dicts of "
+                         f"constructor keyword arguments")
+    return value
+
+
 @functools.cache
 def _telemetry_available() -> bool:
     """Whether rhapsody's ``[telemetry]`` extra (opentelemetry-sdk) is
@@ -265,7 +284,8 @@ class RhapsodySession(PluginSession):
     """
 
     def __init__(self, sid: str, backend_names: list[str] | None = None,
-                 allow_pickled_tasks: bool = True):
+                 allow_pickled_tasks: bool = True,
+                 backend_kwargs: dict[str, dict] | None = None):
         """
         Initialize a RhapsodySession.
 
@@ -273,6 +293,10 @@ class RhapsodySession(PluginSession):
             sid (str):  Unique session identifier.
             backend_names (list[str] | None):
                 Backends to configure.  Defaults to ``['dragon_v3']``.
+            backend_kwargs (dict[str, dict] | None):
+                Constructor keyword arguments per backend name, passed to
+                ``rhapsody.get_backend`` (e.g. ``{'dragon_v3':
+                {'batch_kwargs': {'workers_per_node': 8}}}``).
             allow_pickled_tasks (bool):
                 Allow cloudpickle-encoded function tasks.  Defaults to ``True``.
         """
@@ -282,6 +306,7 @@ class RhapsodySession(PluginSession):
             raise RuntimeError("rhapsody package is not installed")
 
         self.backend_names       = backend_names or ['dragon_v3']
+        self.backend_kwargs      = backend_kwargs or {}
         self.allow_pickled_tasks = allow_pickled_tasks
         self._rh_session         = None
         self._telemetry          = None
@@ -356,7 +381,8 @@ class RhapsodySession(PluginSession):
         try:
             backends = []
             for name in self.backend_names:
-                b = rh.get_backend(name)
+                b = rh.get_backend(name,
+                                   **self.backend_kwargs.get(name, {}))
                 if hasattr(b, '__await__'):
                     b = await b
                 backends.append(b)
@@ -1637,7 +1663,8 @@ class RhapsodyClient(PluginClient):
                          init_timeout: float = 120,
                          sid: str | None = None,
                          ttl: float | None = None,
-                         lifetime: str | None = None):
+                         lifetime: str | None = None,
+                         backend_kwargs: dict[str, dict] | None = None):
         """
         Register a session, optionally specifying backend names.
 
@@ -1658,6 +1685,12 @@ class RhapsodyClient(PluginClient):
                       for sessions reconnected to after long idle phases.
             lifetime: Legacy policy name (``'ephemeral'`` / ``'persistent'``);
                       prefer *ttl*.
+            backend_kwargs: Constructor keyword arguments per backend
+                      name, e.g. ``{'dragon_v3': {'batch_kwargs':
+                      {'workers_per_node': 8}}}``; each named backend must
+                      be one the session starts.  Replaces the endpoint's
+                      ``$RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS`` entry for
+                      that backend.
         """
         has_sse = (self._bc is not None and
                    self._endpoint_id is not None and
@@ -1683,9 +1716,11 @@ class RhapsodyClient(PluginClient):
             # unscoped until the POST returns our sid, then moved to it
             self._register_own(_on_session_status, "session_status", None)
         try:
+            payload = self._session_payload(sid, lifetime, ttl)
+            if backend_kwargs:
+                payload = dict(payload or {}, backend_kwargs=backend_kwargs)
             self._register_and_wait(backends, init_timeout, has_sse,
-                                    outcomes, changed,
-                                    self._session_payload(sid, lifetime, ttl))
+                                    outcomes, changed, payload)
         finally:
             # also when the POST fails: never leave the callback behind
             if has_sse:
@@ -2340,10 +2375,25 @@ class PluginRhapsody(Plugin):
             raise HTTPException(
                 status_code=400,
                 detail="'backends' must be a list of backend names")
+        backend_names = self._backend_names(backends)
+
+        # Same for `backend_kwargs`: a key naming a backend the session
+        # will not start is most likely a typo, so it fails here too.
+        try:
+            requested = _check_backend_kwargs(data.get('backend_kwargs'),
+                                              "'backend_kwargs'")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        unknown = set(requested) - set(backend_names or ['dragon_v3'])
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'backend_kwargs' names backends the session does "
+                       f"not start: {sorted(unknown)}")
+        backend_kwargs = self._backend_kwargs(requested)
 
         owner              = self._request_owner(request)
         sid, lifetime, ttl = await self._normalize_session_policy(data)
-        backend_names      = self._backend_names(backends)
 
         self._ensure_cleanup_task()
 
@@ -2372,7 +2422,8 @@ class PluginRhapsody(Plugin):
         # Build (with the injected profiler) and record, then kick the
         # background init so the HTTP response — and the WebSocket slot — is
         # released immediately, before Dragon is up.
-        session = self._create_session(sid, backend_names=backend_names)
+        session = self._create_session(sid, backend_names=backend_names,
+                                       backend_kwargs=backend_kwargs)
         self._record_session(sid, session, lifetime, ttl, owner)
         log.info("[%s] Registered session %s", self.instance_name, sid)
         asyncio.create_task(self._init_session(sid, session))
@@ -2393,6 +2444,28 @@ class PluginRhapsody(Plugin):
             return backends
         env_backend = os.environ.get('RADICAL_ORBIT_RHAPSODY_BACKEND')
         return [env_backend] if env_backend else None
+
+    @staticmethod
+    def _backend_kwargs(requested: dict[str, dict] | None
+                        ) -> dict[str, dict]:
+        """Resolve the backend constructor kwargs for a new session.
+
+        Starts from ``$RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS`` (JSON, same
+        shape as the request field: ``{backend_name: {kwarg: value}}``), the
+        endpoint operator's default; a backend named in *requested* replaces
+        the default entry of that backend.  An unparseable env value is an
+        operator error and raises a 500 naming the variable.
+        """
+        raw = os.environ.get(BACKEND_KWARGS_ENV)
+        try:
+            merged = dict(_check_backend_kwargs(
+                json.loads(raw) if raw else None, f"${BACKEND_KWARGS_ENV}"))
+        except ValueError as e:      # json.JSONDecodeError included
+            raise HTTPException(
+                status_code=500,
+                detail=f"invalid ${BACKEND_KWARGS_ENV}: {e}") from e
+        merged.update(requested or {})
+        return merged
 
     def _create_session(self, sid: str, **kwargs) -> RhapsodySession:
         """Build a session and inject the endpoint's shared profiler,
@@ -2446,7 +2519,8 @@ class PluginRhapsody(Plugin):
             session = self._sessions.get(DEFAULT_SID)
             if session is None:
                 session = self._create_session(
-                    DEFAULT_SID, backend_names=self._backend_names(None))
+                    DEFAULT_SID, backend_names=self._backend_names(None),
+                    backend_kwargs=self._backend_kwargs(None))
                 self._record_session(DEFAULT_SID, session, 'persistent', None)
                 log.info("[%s] Created persistent 'default' session",
                          self.instance_name)
