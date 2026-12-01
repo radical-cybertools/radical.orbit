@@ -261,6 +261,7 @@ def test_register_session_backend_kwargs_default_backend(monkeypatch):
 
 def test_register_session_backend_kwargs_env_default(monkeypatch):
     '''The env default applies; a request entry replaces it per backend.'''
+    monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND', raising=False)
     monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', json.dumps(
         {"dragon_v3": {"batch_kwargs": {"workers_per_node": 4}},
          "concurrent": {"max_workers": 2}}))
@@ -394,6 +395,7 @@ async def test_initialize_releases_backends_on_cancel(monkeypatch):
 
 
 def test_backend_kwargs_not_shared_between_sessions(monkeypatch):
+    monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND', raising=False)
     monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS',
                        json.dumps(_WPN))
     _, plugin, client = _make_plugin()
@@ -405,6 +407,7 @@ def test_backend_kwargs_not_shared_between_sessions(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_default_session_uses_env_backend_kwargs(monkeypatch):
+    monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND', raising=False)
     monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS',
                        json.dumps(_WPN))
     _, plugin, _ = _make_plugin()
