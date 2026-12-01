@@ -420,28 +420,29 @@ class RhapsodySession(PluginSession):
                     if hasattr(b, '__await__'):
                         b = await b
                     backends.append(b)
+
+                if self._closing:
+                    # closed while the backends were created
+                    raise RuntimeError("session closed during initialization")
+
+                # Offload the blocking ``rh.Session`` construction to a worker
+                # thread (the established ``_prepare_batch`` offload pattern)
+                # so it keeps the work loop responsive during init.
+                rh_session = await asyncio.to_thread(
+                    rh.Session, backends=backends, uid=self._sid)
             except BaseException as e:
-                # a later backend failed (e.g. a bad kwarg) or init was
-                # cancelled: release the ones already started
-                if not isinstance(e, Exception):
-                    # cancelled: the outer handler does not see it, so
-                    # unblock waiters here (as the telemetry branch does),
-                    # before the release a second cancel may cut short
+                # a backend or the rhapsody session failed to build (e.g. a
+                # bad kwarg), the session closed, or init was cancelled:
+                # release the backends no rhapsody session owns
+                if isinstance(e, asyncio.CancelledError):
+                    # the outer handler does not see it, so unblock waiters
+                    # here (as the telemetry branch does), before the
+                    # release a second cancel may cut short
                     self._init_error = "session initialization cancelled"
                     self._init_ready.set()
                 await asyncio.shield(self._release_backends(backends))
                 raise
 
-            if self._closing:
-                # closed while the backends were created: release them
-                await self._release_backends(backends)
-                raise RuntimeError("session closed during initialization")
-
-            # Offload the blocking ``rh.Session`` construction to a worker
-            # thread (the established ``_prepare_batch`` offload pattern) so it
-            # keeps the work loop responsive to other requests during init.
-            rh_session = await asyncio.to_thread(
-                rh.Session, backends=backends, uid=self._sid)
             if self._closing:
                 # closed while the session was being built: the teardown
                 # found nothing to close, so this one is ours to close
@@ -2594,6 +2595,14 @@ class PluginRhapsody(Plugin):
                 "status": "failed",
                 "error":  str(e),
             }, session=sid)
+        except asyncio.CancelledError:
+            # tell a client waiting on SSE, instead of its init timeout
+            self._dispatch_notify("session_status", {
+                "sid":    sid,
+                "status": "failed",
+                "error":  "session initialization cancelled",
+            }, session=sid)
+            raise
 
     # -- route handlers -----------------------------------------------------
 

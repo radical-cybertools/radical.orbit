@@ -394,6 +394,40 @@ async def test_initialize_releases_backends_on_cancel(monkeypatch):
     assert sess._init_error == "session initialization cancelled"
 
 
+@pytest.mark.asyncio
+async def test_initialize_releases_backends_when_session_fails(monkeypatch):
+    '''A failing rh.Session construction releases the started backends.'''
+    from radical.orbit import plugin_rhapsody as prh
+
+    first = MagicMock(spec=['shutdown'])
+    first.shutdown = AsyncMock()
+    monkeypatch.setattr(prh.rh, 'get_backend', MagicMock(return_value=first))
+    monkeypatch.setattr(prh.rh, 'Session',
+                        MagicMock(side_effect=TypeError("bad session")))
+    sess = RhapsodySession('sess.rhfail', backend_names=['a'])
+    with pytest.raises(TypeError):
+        await _REAL_INITIALIZE(sess)
+    first.shutdown.assert_awaited_once()
+    assert 'bad session' in sess._init_error
+
+
+@pytest.mark.asyncio
+async def test_cancelled_init_notifies_failed():
+    '''A cancelled init sends session_status failed before re-raising.'''
+    _, plugin, _ = _make_plugin()
+    session = MagicMock()
+    session._init_ready.is_set.return_value = False
+    session.initialize = AsyncMock(side_effect=asyncio.CancelledError)
+    sent = []
+    plugin._dispatch_notify = lambda topic, data, session=None: \
+        sent.append((topic, data))
+    with pytest.raises(asyncio.CancelledError):
+        await plugin._init_session('s1', session)
+    assert sent == [("session_status", {
+        "sid": "s1", "status": "failed",
+        "error": "session initialization cancelled"})]
+
+
 def test_backend_kwargs_not_shared_between_sessions(monkeypatch):
     monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND', raising=False)
     monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS',
