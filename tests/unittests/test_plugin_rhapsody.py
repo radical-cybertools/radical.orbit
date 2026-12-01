@@ -367,6 +367,30 @@ async def test_initialize_releases_backends_on_later_failure(monkeypatch):
     assert 'bad kwarg' in sess._init_error
 
 
+@pytest.mark.asyncio
+async def test_initialize_releases_backends_on_cancel(monkeypatch):
+    '''Init cancelled while awaiting a later backend releases the first.'''
+    from radical.orbit import plugin_rhapsody as prh
+
+    first = MagicMock(spec=['shutdown'])
+    first.shutdown = AsyncMock()
+    started = asyncio.Event()
+
+    async def _slow():
+        started.set()
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(prh.rh, 'get_backend',
+                        MagicMock(side_effect=[first, _slow()]))
+    sess = RhapsodySession('sess.cancel', backend_names=['a', 'b'])
+    task = asyncio.create_task(_REAL_INITIALIZE(sess))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    first.shutdown.assert_awaited_once()
+
+
 def test_backend_kwargs_not_shared_between_sessions(monkeypatch):
     monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS',
                        json.dumps(_WPN))

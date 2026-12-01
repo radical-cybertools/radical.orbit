@@ -420,10 +420,10 @@ class RhapsodySession(PluginSession):
                     if hasattr(b, '__await__'):
                         b = await b
                     backends.append(b)
-            except Exception:
-                # a later backend failed (e.g. a bad kwarg): release the
-                # ones already started
-                await self._release_backends(backends)
+            except BaseException:
+                # a later backend failed (e.g. a bad kwarg) or init was
+                # cancelled: release the ones already started
+                await asyncio.shield(self._release_backends(backends))
                 raise
 
             if self._closing:
