@@ -420,10 +420,15 @@ class RhapsodySession(PluginSession):
                     if hasattr(b, '__await__'):
                         b = await b
                     backends.append(b)
-            except BaseException:
+            except BaseException as e:
                 # a later backend failed (e.g. a bad kwarg) or init was
                 # cancelled: release the ones already started
                 await asyncio.shield(self._release_backends(backends))
+                if not isinstance(e, Exception):
+                    # cancelled: the outer handler does not see it, so
+                    # unblock waiters here (as the telemetry branch does)
+                    self._init_error = "session initialization cancelled"
+                    self._init_ready.set()
                 raise
 
             if self._closing:

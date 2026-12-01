@@ -389,6 +389,8 @@ async def test_initialize_releases_backends_on_cancel(monkeypatch):
     with pytest.raises(asyncio.CancelledError):
         await task
     first.shutdown.assert_awaited_once()
+    assert sess._init_ready.is_set()
+    assert sess._init_error == "session initialization cancelled"
 
 
 def test_backend_kwargs_not_shared_between_sessions(monkeypatch):
