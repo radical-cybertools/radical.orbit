@@ -424,7 +424,7 @@ class RhapsodySession(PluginSession):
                 if self._closing:
                     # closed while the backends were created
                     raise RuntimeError("session closed during initialization")
-            except BaseException as e:
+            except (Exception, asyncio.CancelledError) as e:
                 # a backend failed to build (e.g. a bad kwarg), the session
                 # closed, or init was cancelled: release the ones started.
                 # Unblock waiters first: a cancel during the shielded
@@ -445,7 +445,7 @@ class RhapsodySession(PluginSession):
                 rh_session = await asyncio.to_thread(
                     rh.Session, backends=backends, uid=self._sid)
             except Exception:
-                await self._release_backends(backends)
+                await asyncio.shield(self._release_backends(backends))
                 raise
 
             if self._closing:
