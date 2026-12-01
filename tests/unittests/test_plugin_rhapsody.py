@@ -295,14 +295,49 @@ def test_register_session_backend_kwargs_rejected(monkeypatch, value):
 
 
 @pytest.mark.parametrize('raw', ['{not json', '[1, 2]', '{"dragon_v3": 8}'])
-def test_register_session_backend_kwargs_bad_env(monkeypatch, raw):
-    '''An invalid env default fails the registration, naming the variable.'''
+def test_register_session_backend_kwargs_bad_env(monkeypatch, caplog, raw):
+    '''An invalid env default logs an error at plugin init and is ignored.'''
     monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', raw)
-    _, plugin, client = _make_plugin()
+    with caplog.at_level('ERROR', logger='radical.orbit'):
+        _, plugin, client = _make_plugin()
+    assert 'RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS' in caplog.text
     resp = client.post(f"{plugin.namespace}/register_session")
-    assert resp.status_code == 500
-    assert 'RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS' in resp.json()['detail']
-    assert not plugin._sessions
+    assert resp.status_code == 200
+    assert plugin._sessions[resp.json()['sid']].backend_kwargs == {}
+
+
+def test_register_session_backends_must_be_strings():
+    _, plugin, client = _make_plugin()
+    resp = client.post(f"{plugin.namespace}/register_session",
+                       json={"backends": [["dragon_v3"]]})
+    assert resp.status_code == 400
+
+
+def test_reconnect_ignores_backend_kwargs(monkeypatch, caplog):
+    '''A reconnect is not checked against the request's backends; its
+    kwargs are ignored with a warning and the session is unchanged.'''
+    monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', raising=False)
+    _, plugin, client = _make_plugin()
+    resp = client.post(f"{plugin.namespace}/register_session",
+                       json={"backends": ["concurrent"]})
+    sid = resp.json()['sid']
+    with caplog.at_level('WARNING', logger='radical.orbit'):
+        resp = client.post(f"{plugin.namespace}/register_session",
+                           json={"sid": sid, "backend_kwargs":
+                                 {"concurrent": {"max_workers": 2}}})
+    assert resp.status_code == 200
+    assert plugin._sessions[sid].backend_kwargs == {}
+    assert 'backend_kwargs ignored' in caplog.text
+
+
+def test_backend_kwargs_not_shared_between_sessions(monkeypatch):
+    monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS',
+                       json.dumps(_WPN))
+    _, plugin, client = _make_plugin()
+    a = client.post(f"{plugin.namespace}/register_session").json()['sid']
+    b = client.post(f"{plugin.namespace}/register_session").json()['sid']
+    plugin._sessions[a].backend_kwargs['dragon_v3']['batch_kwargs'].clear()
+    assert plugin._sessions[b].backend_kwargs == _WPN
 
 
 @pytest.mark.asyncio
