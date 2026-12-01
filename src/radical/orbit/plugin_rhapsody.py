@@ -138,6 +138,10 @@ def _check_backend_kwargs(value, what: str) -> dict[str, dict]:
             for k, v in value.items()):
         raise ValueError(f"{what} must map backend names to dicts of "
                          f"constructor keyword arguments")
+    for name, kwargs in value.items():
+        if 'backend_name' in kwargs:     # get_backend's own first parameter
+            raise ValueError(f"{what}: 'backend_name' is not a constructor "
+                             f"keyword argument (backend {name!r})")
     return value
 
 
@@ -396,26 +400,35 @@ class RhapsodySession(PluginSession):
             data = {**data, 'sid': self.sid}
         super().notify(topic, data)
 
+    async def _release_backends(self, backends: list) -> None:
+        """Shut down backends no rhapsody session owns yet."""
+        for b in backends:
+            try:
+                if hasattr(b, 'shutdown'):
+                    await b.shutdown()
+            except Exception as e:
+                log.warning("[%s] backend shutdown failed: %s", self._sid, e)
+
     async def initialize(self) -> None:
         """Asynchronously initialize the session and its backends."""
         try:
             backends = []
-            for name in self.backend_names:
-                b = rh.get_backend(name,
-                                   **self.backend_kwargs.get(name, {}))
-                if hasattr(b, '__await__'):
-                    b = await b
-                backends.append(b)
+            try:
+                for name in self.backend_names:
+                    b = rh.get_backend(name,
+                                       **self.backend_kwargs.get(name, {}))
+                    if hasattr(b, '__await__'):
+                        b = await b
+                    backends.append(b)
+            except Exception:
+                # a later backend failed (e.g. a bad kwarg): release the
+                # ones already started
+                await self._release_backends(backends)
+                raise
 
             if self._closing:
                 # closed while the backends were created: release them
-                for b in backends:
-                    try:
-                        if hasattr(b, 'shutdown'):
-                            await b.shutdown()
-                    except Exception as e:
-                        log.warning("[%s] backend shutdown failed: %s",
-                                    self._sid, e)
+                await self._release_backends(backends)
                 raise RuntimeError("session closed during initialization")
 
             # Offload the blocking ``rh.Session`` construction to a worker
@@ -2402,11 +2415,7 @@ class PluginRhapsody(Plugin):
             raise HTTPException(
                 status_code=400,
                 detail="'backends' must be a list of backend names")
-        try:
-            requested = _check_backend_kwargs(data.get('backend_kwargs'),
-                                              "'backend_kwargs'")
-        except ValueError as e:
-            raise HTTPException(status_code=400, detail=str(e)) from e
+        requested = data.get('backend_kwargs')
 
         owner              = self._request_owner(request)
         sid, lifetime, ttl = await self._normalize_session_policy(data)
@@ -2437,8 +2446,12 @@ class PluginRhapsody(Plugin):
             return {"sid": sid,
                     "status": self._session_status(self._sessions[sid])}
 
-        # A new session: `backend_kwargs` must name backends it starts (a
-        # key for any other is most likely a typo).
+        # A new session: `backend_kwargs` must be well-formed and name
+        # backends it starts (a key for any other is most likely a typo).
+        try:
+            requested = _check_backend_kwargs(requested, "'backend_kwargs'")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
         backend_names = self._backend_names(backends)
         unknown = set(requested) - set(backend_names or DEFAULT_BACKENDS)
         if unknown:
@@ -2486,7 +2499,7 @@ class PluginRhapsody(Plugin):
         """
         return copy.deepcopy({**self._env_backend_kwargs, **(requested or {})})
 
-    def _warn_unused_kwargs(self, sid: str, requested: dict) -> None:
+    def _warn_unused_kwargs(self, sid: str, requested) -> None:
         """Warn that `backend_kwargs` do not apply to an existing session."""
         if requested:
             log.warning("[%s] backend_kwargs ignored for session %s: they"

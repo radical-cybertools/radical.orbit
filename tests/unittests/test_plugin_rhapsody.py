@@ -330,6 +330,43 @@ def test_reconnect_ignores_backend_kwargs(monkeypatch, caplog):
     assert 'backend_kwargs ignored' in caplog.text
 
 
+def test_register_session_backend_kwargs_reserved_key(monkeypatch):
+    monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', raising=False)
+    _, plugin, client = _make_plugin()
+    resp = client.post(f"{plugin.namespace}/register_session",
+                       json={"backend_kwargs":
+                             {"dragon_v3": {"backend_name": "x"}}})
+    assert resp.status_code == 400
+    assert 'backend_name' in resp.json()['detail']
+
+
+def test_reconnect_ignores_malformed_backend_kwargs(monkeypatch):
+    monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', raising=False)
+    _, plugin, client = _make_plugin()
+    sid = client.post(f"{plugin.namespace}/register_session").json()['sid']
+    resp = client.post(f"{plugin.namespace}/register_session",
+                       json={"sid": sid, "backend_kwargs": {"dragon_v3": 8}})
+    assert resp.status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_initialize_releases_backends_on_later_failure(monkeypatch):
+    '''A backend that fails to build releases those already started.'''
+    from radical.orbit import plugin_rhapsody as prh
+
+    first = MagicMock(spec=['shutdown'])
+    first.shutdown = AsyncMock()
+    get_backend = MagicMock(side_effect=[first, TypeError("bad kwarg")])
+    monkeypatch.setattr(prh.rh, 'get_backend', get_backend)
+
+    sess = RhapsodySession('sess.partial', backend_names=['a', 'b'])
+    with pytest.raises(TypeError):
+        await _REAL_INITIALIZE(sess)
+
+    first.shutdown.assert_awaited_once()
+    assert 'bad kwarg' in sess._init_error
+
+
 def test_backend_kwargs_not_shared_between_sessions(monkeypatch):
     monkeypatch.setenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS',
                        json.dumps(_WPN))
