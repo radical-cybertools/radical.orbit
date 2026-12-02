@@ -2431,12 +2431,43 @@ class TestCwdAtDispatch:
         assert r.status_code == 400
         assert r.json()['detail'] == "submit requires 'task_id', 'cmd', 'cwd'"
 
-    def test_rhapsody_dialect_still_requires_a_cwd(self, tmp_path):
+    def test_rhapsody_dialect_without_cwd_runs_in_a_class_pool(
+            self, tmp_path):
+        """A function task carries no cwd; it is accepted, dispatched, and
+        forwarded without one -- as in a single-member pool."""
         plugin, client, sid = _class_session(tmp_path)
-        r = client.post(f'{plugin.namespace}/submit_rh/{sid}', json={
-            'tasks': [{'uid': 't.1', 'pool': 'fed'}]})
-        assert r.status_code == 400
-        assert 'cwd' in r.json()['detail']
+        ps = _pool(plugin, sid, 'fed')
+        pilot = ps.pilots['p.1'] = PilotRecord(
+            pid='p.1', pool='fed', owning_sid=sid, size_key='d',
+            rhapsody_backend='concurrent', state=PILOT_ACTIVE,
+            member_id='m_x', attributes={'software': ['x']}, nodes=1,
+            cpus_per_node=4, child_endpoint_name='fed_m_x_p.1', capacity=4)
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(return_value=[])
+
+        async def drive():
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)), \
+                 patch.object(ps.policy, 'pick_dispatch',
+                              side_effect=lambda _ps: next(
+                                  ((t, pilot) for t in _ps.pending_queue()),
+                                  None)):
+                r = await asyncio.to_thread(
+                    client.post, f'{plugin.namespace}/submit_rh/{sid}',
+                    json={'tasks': [_dialect_td('t.1', pool='fed')]})
+                for _ in range(100):
+                    if rh.submit_tasks.called:
+                        break
+                    await asyncio.sleep(0.01)
+                return r
+
+        r = asyncio.run(drive())
+        assert r.status_code == 200, r.text
+        assert r.json() == [{'uid': 't.1', 'state': TASK_QUEUED}]
+        assert ps.tasks['t.1'].state == TASK_RUNNING
+        sent = rh.submit_tasks.call_args.args[0]
+        assert [d['uid'] for d in sent] == [f't.1.{sid}']
+        assert 'cwd' not in sent[0]
 
     def test_explicit_cwd_refused_with_a_non_shared_member(self, tmp_path):
         plugin, client, sid = _class_session(tmp_path, members=[
