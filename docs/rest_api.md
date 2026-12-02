@@ -179,7 +179,11 @@ Namespace: `psij`
 
 Namespace: `rhapsody`
 
-`register_session` accepts an optional body: `{"backends": ["local", "dragon_v3"]}`
+`register_session` accepts an optional body:
+`{"backends": ["dragon_native"], "backend_kwargs": {"dragon_native": {"workers_per_node": 8}}}`.
+`backends` defaults to `["dragon_native"]` (or `$RADICAL_ORBIT_RHAPSODY_BACKEND`).
+`backend_kwargs` maps a backend the session starts to its constructor arguments;
+`$RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS` (same shape, JSON) is the endpoint default.
 
 | Method | Path | Description |
 |----|----|----|

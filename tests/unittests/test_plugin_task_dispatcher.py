@@ -22,6 +22,8 @@ import time
 from pathlib import Path
 from unittest.mock import patch, AsyncMock, MagicMock
 
+import msgpack
+
 import pytest
 from fastapi import FastAPI
 from starlette.testclient import TestClient
@@ -264,6 +266,28 @@ class TestSessionTeardown:
         assert r.json()['pools_reclaimed'] == 1
         assert sid not in plugin._pool_states
         assert ps.pilots['p.1'].state == PILOT_FAILED
+
+    @pytest.mark.parametrize('lifetime', ['persistent', 'ephemeral'])
+    def test_a_broker_stop_keeps_only_persistent_pools(self, tmp_path,
+                                                       lifetime):
+        '''The restarted broker replays a persistent session's pools: its
+        pilots (and their tasks) must survive the stop.'''
+        _, plugin = _make_plugin(tmp_path)
+
+        async def scenario():
+            plugin._maybe_start()
+            sid = await plugin._open_session('A', lifetime, None)
+            plugin._materialise_pool(sid, _make_pool_cfg())
+            ps = _pool(plugin, sid, 'cpu')
+            ps.pilots['p.1'] = PilotRecord(
+                pid='p.1', pool='cpu', owning_sid=sid, size_key='s',
+                rhapsody_backend='concurrent', state=PILOT_ACTIVE)
+            await plugin.shutdown()
+            return ps
+
+        ps = asyncio.run(scenario())
+        assert ps.pilots['p.1'].state == (
+            PILOT_ACTIVE if lifetime == 'persistent' else PILOT_FAILED)
 
     def test_ephemeral_pool_survives_owner_loss_until_idle(self, tmp_path):
         '''A client may disconnect and reconnect later: owner loss does not
@@ -1225,9 +1249,9 @@ class TestRhapsodyDialect:
         # uids are namespaced by the owning session: the pilot's rhapsody
         # session is shared, client-side counters are not unique across
         # sessions
-        assert [d['uid'] for d in sent] == ['t.1.A', 't.2.A']
-        assert plugin._uid_to_task['t.1.A'] == ('A', 'cpu', 't.1')
-        assert ps.tasks['t.1'].rhapsody_uid == 't.1.A'
+        assert [d['uid'] for d in sent] == ['t.1.A.1', 't.2.A.1']
+        assert plugin._uid_to_task['t.1.A.1'] == ('A', 'cpu', 't.1')
+        assert ps.tasks['t.1'].rhapsody_uid == 't.1.A.1'
         assert ps.tasks['t.1'].state == TASK_RUNNING
 
     def _submit_one(self, tmp_path, submit):
@@ -1245,7 +1269,7 @@ class TestRhapsodyDialect:
         td.pop('pool')
         task = ps.tasks['t.1'] = TaskRecord(
             task_id='t.1', pool='cpu', owning_sid='A', cmd=[], cwd='',
-            task_dict=td, state=TASK_RUNNING)
+            task_dict=td, state=TASK_RUNNING, pilot_id='p.1', attempt=1)
 
         async def drive():
             loop    = asyncio.get_running_loop()
@@ -1268,7 +1292,7 @@ class TestRhapsodyDialect:
         def deliver():
             plugin._on_event({
                 'plugin': 'rhapsody', 'topic': 'task_status',
-                'data'  : {'uid': 't.1.A', 'state': 'DONE', 'exit_code': 0}})
+                'data'  : {'uid': 't.1.A.1', 'state': 'DONE', 'exit_code': 0}})
             handled.set()
 
         loop.call_soon_threadsafe(deliver)
@@ -1287,7 +1311,7 @@ class TestRhapsodyDialect:
         plugin, task = self._submit_one(tmp_path, submit)
         assert task.state == TASK_FAILED
         assert task.rhapsody_uid is None
-        assert 't.1.A' not in plugin._uid_to_task
+        assert 't.1.A.1' not in plugin._uid_to_task
 
     def test_failed_submit_keeps_outcome_already_reported(self, tmp_path):
         def submit(plugin, loop):
@@ -3780,3 +3804,1295 @@ def test_dispatcher_queued_tasks_keep_the_session_while_a_pilot_waits():
     assert session.is_busy() is True               # progress resets the cap
     task.state = 'QUEUED'
     assert session.is_busy() is True
+
+# ---------------------------------------------------------------------------
+# Undelivered calls (503, unknown endpoint) requeue; absent pilots pause
+# ---------------------------------------------------------------------------
+
+
+def _broker_503():
+    from radical.orbit.errors import error_body
+    return {'status' : 503,
+            'headers': {'content-type': 'application/json',
+                        'retry-after' : '1'},
+            'body'   : error_body(503, 'endpoint is disconnected')}
+
+
+class _FakeCaller:
+    '''A broker caller answering every call with *answer* (a response dict,
+    or an exception to raise), like ``BrokerCaller.call_threadsafe``.'''
+
+    def __init__(self, answer):
+        self.answer = answer
+        self.calls  = []
+
+    def call_threadsafe(self, dst, method, path, **_kw):
+        import concurrent.futures
+        self.calls.append((dst, method, path))
+        fut = concurrent.futures.Future()
+        if isinstance(self.answer, BaseException):
+            fut.set_exception(self.answer)
+        else:
+            fut.set_result(self.answer)
+        return fut
+
+
+class TestUndeliveredRequeue:
+
+    def _setup(self, tmp_path, caller=None, members=None):
+        _, plugin = _make_plugin(tmp_path, broker_caller=caller)
+        client = TestClient(plugin._app)
+        sid = _register(client, plugin, body={
+            'sid': 'A', 'lifetime': 'persistent',
+            'pools': [_class_pool_dict(members or [
+                _member('m_x', scratch_base=str(tmp_path / 'mx'))])]})
+        ps    = _pool(plugin, sid, 'fed')
+        pilot = PilotRecord(
+            pid='p.1', pool='fed', owning_sid=sid, size_key='d',
+            rhapsody_backend='concurrent', state=PILOT_ACTIVE,
+            member_id='m_x', endpoint_name='ep_m_x',
+            attributes={'software': ['x']}, nodes=1, cpus_per_node=4,
+            child_endpoint_name='fed_m_x_p.1', capacity=4)
+        ps.pilots['p.1'] = pilot
+        with patch.object(ps.policy, 'pick_dispatch', return_value=None):
+            for tid in ('t.1', 't.2'):
+                r = client.post(f'{plugin.namespace}/submit/{sid}', json={
+                    'pool': 'fed', 'task_id': tid, 'cmd': ['/bin/echo']})
+                assert r.status_code == 200, r.text
+        tasks = [ps.tasks['t.1'], ps.tasks['t.2']]
+        for t in tasks:
+            assert plugin._claim(ps, t, pilot)
+        return plugin, ps, pilot, tasks
+
+    @staticmethod
+    def _assert_requeued(task, pilot_in_flight, pilot):
+        assert task.state        == TASK_QUEUED
+        assert task.pilot_id     is None
+        assert task.member_id    is None
+        assert task.rhapsody_uid is None
+        assert task.requeues     == 0
+        assert pilot.in_flight   == pilot_in_flight
+
+    def test_submit_503_through_the_caller_requeues(self, tmp_path):
+        from radical.orbit.plugin_rhapsody import RhapsodyClient
+        caller = _FakeCaller(_broker_503())
+        plugin, ps, pilot, tasks = self._setup(tmp_path, caller)
+        rh = plugin._make_child_client(RhapsodyClient, 'rhapsody',
+                                       pilot.child_endpoint_name)
+        rh._sid = 'rs.1'
+        with patch.object(plugin, '_get_rhapsody_client',
+                          new=AsyncMock(return_value=rh)):
+            asyncio.run(plugin._do_rhapsody_submit(ps, tasks, pilot))
+        assert caller.calls                  # the submit went out
+        for t in tasks:
+            self._assert_requeued(t, 0, pilot)
+            assert t.rhapsody_uid is None
+        assert not any(k[2] in ('t.1', 't.2')
+                       for k in plugin._uid_to_task.values())
+
+    def test_requeued_task_is_dispatched_again(self, tmp_path):
+        plugin, ps, pilot, tasks = self._setup(tmp_path)
+        e = RuntimeError('HTTP 503')
+        e.status_code = 503
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(side_effect=e)
+        with patch.object(plugin, '_get_rhapsody_client',
+                          new=AsyncMock(return_value=rh)):
+            asyncio.run(plugin._do_rhapsody_submit(ps, tasks, pilot))
+        assert all(t.state == TASK_QUEUED for t in tasks)
+        ok = MagicMock()
+        ok.submit_tasks = MagicMock(return_value=[])
+
+        async def drive():
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=ok)):
+                plugin._drain_pending(ps)
+                await asyncio.sleep(0.05)
+        asyncio.run(drive())
+        assert all(t.state == TASK_RUNNING for t in tasks)
+        ok.submit_tasks.assert_called_once()
+
+    def test_register_503_requeues_and_caches_nothing(self, tmp_path):
+        caller = _FakeCaller(_broker_503())
+        plugin, ps, pilot, tasks = self._setup(tmp_path, caller)
+        asyncio.run(plugin._do_rhapsody_submit(ps, tasks, pilot))
+        for t in tasks:
+            self._assert_requeued(t, 0, pilot)
+        assert not plugin._child_clients
+        assert not plugin._child_persistent         # no ttl=0 session
+        assert pilot.child_endpoint_name not in plugin._child_touchable
+
+    def test_endpoint_unknown_requeues(self, tmp_path):
+        from radical.orbit.errors import EndpointUnknown
+        caller = _FakeCaller(EndpointUnknown("endpoint 'x' unknown"))
+        plugin, ps, pilot, tasks = self._setup(tmp_path, caller)
+        asyncio.run(plugin._do_rhapsody_submit(ps, tasks, pilot))
+        for t in tasks:
+            self._assert_requeued(t, 0, pilot)
+
+    def test_call_cap_runtime_error_still_fails(self, tmp_path):
+        caller = _FakeCaller(RuntimeError('broker in-flight calls at cap'))
+        plugin, ps, pilot, tasks = self._setup(tmp_path, caller)
+        asyncio.run(plugin._do_rhapsody_submit(ps, tasks, pilot))
+        assert all(t.state == TASK_FAILED for t in tasks)
+
+    def test_submit_500_still_fails(self, tmp_path):
+        plugin, ps, pilot, tasks = self._setup(tmp_path)
+        e = RuntimeError('HTTP 500')
+        e.status_code = 500
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(side_effect=e)
+        with patch.object(plugin, '_get_rhapsody_client',
+                          new=AsyncMock(return_value=rh)):
+            asyncio.run(plugin._do_rhapsody_submit(ps, tasks, pilot))
+        assert all(t.state == TASK_FAILED for t in tasks)
+        assert pilot.in_flight == 0
+
+    @pytest.mark.parametrize('status, rest_state',
+                             [(503, TASK_QUEUED), (500, TASK_FAILED)])
+    def test_partial_batch_keeps_accepted_tasks(self, tmp_path, status,
+                                                rest_state):
+        plugin, ps, pilot, tasks = self._setup(tmp_path)
+        e = RuntimeError(f'HTTP {status}')
+        e.status_code   = status
+        e.accepted_uids = ['t.1.1']
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(side_effect=e)
+        with patch.object(plugin, '_get_rhapsody_client',
+                          new=AsyncMock(return_value=rh)):
+            asyncio.run(plugin._do_rhapsody_submit(ps, tasks, pilot))
+        assert tasks[0].state        == TASK_RUNNING
+        assert tasks[0].rhapsody_uid == 't.1.1'
+        assert plugin._uid_to_task['t.1.1'] == ('A', 'fed', 't.1')
+        assert tasks[1].state        == rest_state
+        assert pilot.in_flight       == 1
+
+    @pytest.mark.parametrize('status', [503, 500])
+    def test_late_error_leaves_a_handed_on_task_alone(self, tmp_path,
+                                                      status):
+        '''The pilot is lost during the submit, its task requeued and
+        dispatched to another pilot under the same uid; the late error of
+        the first submit must not touch the new placement.'''
+        plugin, ps, pilot, tasks = self._setup(tmp_path)
+        other = PilotRecord(
+            pid='p.2', pool='fed', owning_sid='A', size_key='d',
+            rhapsody_backend='concurrent', state=PILOT_ACTIVE,
+            member_id='m_x', endpoint_name='ep_m_x',
+            attributes={'software': ['x']}, nodes=1, cpus_per_node=4,
+            child_endpoint_name='fed_m_x_p.2', capacity=4)
+        ps.pilots['p.2'] = other
+        e = RuntimeError(f'HTTP {status}')
+        e.status_code = status
+        loop_box = {}
+
+        def submit(_dicts):
+            def hand_on():
+                plugin._finalize_pilot(ps, pilot, PILOT_FAILED, 'lost')
+                for t in tasks:
+                    assert plugin._claim(ps, t, other)
+                    t.rhapsody_uid = t.task_id
+                    plugin._uid_to_task[t.task_id] = ('A', 'fed', t.task_id)
+            done = threading.Event()
+            loop_box['loop'].call_soon_threadsafe(
+                lambda: (hand_on(), done.set()))
+            assert done.wait(5)
+            raise e
+
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(side_effect=submit)
+
+        async def drive():
+            loop_box['loop'] = asyncio.get_running_loop()
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)):
+                await plugin._do_rhapsody_submit(ps, tasks, pilot)
+        asyncio.run(drive())
+        for t in tasks:
+            assert t.state    == TASK_RUNNING
+            assert t.pilot_id == 'p.2'
+            assert plugin._uid_to_task[t.task_id] == ('A', 'fed', t.task_id)
+        assert other.in_flight == 2
+
+    def test_staging_put_503_requeues_and_keeps_spool(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _register(client, plugin, body={
+            'sid': 'A', 'lifetime': 'persistent',
+            'pools': [_class_pool_dict([
+                _member('m_x', shared_fs=False, scratch_base='/remote')])]})
+        ps    = _pool(plugin, sid, 'fed')
+        pilot = PilotRecord(
+            pid='p.1', pool='fed', owning_sid=sid, size_key='d',
+            rhapsody_backend='concurrent', state=PILOT_ACTIVE,
+            member_id='m_x', endpoint_name='ep_m_x',
+            attributes={'software': ['x']}, nodes=1, cpus_per_node=4,
+            child_endpoint_name='fed_m_x_p.1', capacity=4)
+        ps.pilots['p.1'] = pilot
+        b64 = base64.b64encode(b'data').decode()
+        with patch.object(ps.policy, 'pick_dispatch', return_value=None):
+            r = client.post(f'{plugin.namespace}/submit/{sid}', json={
+                'pool': 'fed', 'task_id': 't.1', 'cmd': ['/bin/cat', 'in'],
+                'inputs_b64': {'in': b64}})
+            assert r.status_code == 200, r.text
+        task = ps.tasks['t.1']
+        assert plugin._claim(ps, task, pilot)
+        e = RuntimeError('HTTP 503')
+        e.status_code = 503
+        stg = MagicMock()
+        stg.put = MagicMock(side_effect=e)
+        rh  = MagicMock()
+        with patch.object(plugin, '_get_staging_client',
+                          new=AsyncMock(return_value=stg)), \
+             patch.object(plugin, '_get_rhapsody_client',
+                          new=AsyncMock(return_value=rh)):
+            asyncio.run(plugin._do_rhapsody_submit(ps, [task], pilot))
+        assert task.state    == TASK_QUEUED
+        assert task.task_id  == 't.1'
+        assert (ps.spool_dir('t.1') / 'in').read_bytes() == b'data'
+        rh.submit_tasks.assert_not_called()
+
+        # after a restart (state reloaded from disk) the spool is still
+        # there, and the next placement puts the inputs again
+        _, plugin2 = _make_plugin(tmp_path)
+        ps2   = _pool(plugin2, 'A', 'fed')
+        task2 = ps2.tasks['t.1']
+        assert task2.state == TASK_QUEUED
+        pilot2 = ps2.pilots['p.1']
+        pilot2.accepting_new_tasks = True
+        assert plugin2._claim(ps2, task2, pilot2)
+        stg2 = MagicMock()
+        with patch.object(plugin2, '_get_staging_client',
+                          new=AsyncMock(return_value=stg2)), \
+             patch.object(plugin2, '_get_rhapsody_client',
+                          new=AsyncMock(return_value=MagicMock())):
+            asyncio.run(plugin2._do_rhapsody_submit(ps2, [task2], pilot2))
+        stg2.put.assert_called_once()
+        assert task2.state == TASK_RUNNING
+
+    def test_staging_client_503_requeues(self, tmp_path):
+        caller = _FakeCaller(_broker_503())
+        _, plugin = _make_plugin(tmp_path, broker_caller=caller)
+        client = TestClient(plugin._app)
+        sid = _register(client, plugin, body={
+            'sid': 'A', 'lifetime': 'persistent',
+            'pools': [_class_pool_dict([
+                _member('m_x', shared_fs=False, scratch_base='/remote')])]})
+        ps    = _pool(plugin, sid, 'fed')
+        pilot = PilotRecord(
+            pid='p.1', pool='fed', owning_sid=sid, size_key='d',
+            rhapsody_backend='concurrent', state=PILOT_ACTIVE,
+            member_id='m_x', endpoint_name='ep_m_x',
+            attributes={'software': ['x']}, nodes=1, cpus_per_node=4,
+            child_endpoint_name='fed_m_x_p.1', capacity=4)
+        ps.pilots['p.1'] = pilot
+        with patch.object(ps.policy, 'pick_dispatch', return_value=None):
+            client.post(f'{plugin.namespace}/submit/{sid}', json={
+                'pool': 'fed', 'task_id': 't.1', 'cmd': ['/bin/echo']})
+        task = ps.tasks['t.1']
+        assert plugin._claim(ps, task, pilot)
+        asyncio.run(plugin._do_rhapsody_submit(ps, [task], pilot))
+        assert task.state == TASK_QUEUED
+
+
+def _present(plugin, ps):
+    '''Deliver ``present`` for pilot p.1 (its un-pause drains: needs a loop).'''
+    async def drive():
+        with patch.object(plugin, '_get_rhapsody_client',
+                          new=AsyncMock(return_value=MagicMock())):
+            plugin._reconcile_pilots_for(
+                ps, {'fed_m_x_p.1': {'liveness': 'present'}})
+            await asyncio.sleep(0.01)
+    asyncio.run(drive())
+
+
+class TestCancelAndOwnership:
+
+    _setup = TestUndeliveredRequeue._setup
+
+    def test_cancel_during_requeue_and_drain_stays_canceled(self, tmp_path):
+        plugin, ps, pilot, tasks = self._setup(tmp_path)
+        task, other_task = tasks
+        task.rhapsody_uid = 't.1'
+        plugin._uid_to_task['t.1'] = ('A', 'fed', 't.1')
+        other = PilotRecord(
+            pid='p.2', pool='fed', owning_sid='A', size_key='d',
+            rhapsody_backend='concurrent', state=PILOT_ACTIVE,
+            member_id='m_x', endpoint_name='ep_m_x',
+            attributes={'software': ['x']}, nodes=1, cpus_per_node=4,
+            child_endpoint_name='fed_m_x_p.2', capacity=4)
+        ps.pilots['p.2'] = other
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(return_value=[])
+
+        async def drive():
+            release = asyncio.Event()
+
+            async def blocking_cancel(*_a):
+                await release.wait()
+            with patch.object(plugin, '_cancel_rhapsody_tasks',
+                              side_effect=blocking_cancel), \
+                 patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)):
+                cancel = asyncio.ensure_future(plugin._cancel_task(ps, task))
+                await asyncio.sleep(0.01)            # blocked in the cancel
+                # the in-flight submit's late 503, then a drain
+                plugin._requeue_tasks(ps, [task, other_task], pilot, '503')
+                plugin._drain_pending(ps)
+                await asyncio.sleep(0.05)
+                release.set()
+                await cancel
+        asyncio.run(drive())
+        assert task.state    == TASK_CANCELED
+        assert task.pilot_id != 'p.2'
+        sent = [d['uid'] for c in rh.submit_tasks.call_args_list
+                for d in c.args[0]]
+        assert 't.1' not in sent
+        for p in (pilot, other):                    # one slot per live task
+            assert p.in_flight == sum(
+                1 for t in ps.tasks.values()
+                if t.state == TASK_RUNNING and t.pilot_id == p.pid)
+
+    @pytest.mark.parametrize('where', ['rhapsody', 'staging'])
+    def test_unexpected_client_error_fails(self, tmp_path, where):
+        members = [_member('m_x', shared_fs=False, scratch_base='/remote')] \
+            if where == 'staging' else None
+        plugin, ps, pilot, tasks = self._setup(tmp_path, members=members)
+        boom = AsyncMock(side_effect=ValueError('boom'))
+        ok   = AsyncMock(return_value=MagicMock())
+        with patch.object(plugin, '_get_rhapsody_client',
+                          new=boom if where == 'rhapsody' else ok), \
+             patch.object(plugin, '_get_staging_client',
+                          new=boom if where == 'staging' else ok):
+            asyncio.run(plugin._do_rhapsody_submit(ps, tasks, pilot))
+        assert all(t.state == TASK_FAILED for t in tasks)
+
+    def test_task_cancelled_during_client_await_is_not_submitted(
+            self, tmp_path):
+        plugin, ps, pilot, tasks = self._setup(tmp_path)
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(return_value=[])
+
+        async def get_client(*_a, **_kw):
+            await plugin._cancel_task(ps, tasks[0])
+            return rh
+        with patch.object(plugin, '_cancel_rhapsody_tasks', new=AsyncMock()), \
+             patch.object(plugin, '_get_rhapsody_client',
+                          side_effect=get_client):
+            asyncio.run(plugin._do_rhapsody_submit(ps, tasks, pilot))
+        sent = [d['uid'] for d in rh.submit_tasks.call_args.args[0]]
+        assert sent == ['t.2.1']
+        assert tasks[0].state == TASK_CANCELED
+        assert tasks[1].state == TASK_RUNNING
+
+
+class TestPlaceInputsOwnership:
+
+    _setup = TestUndeliveredRequeue._setup
+
+    @pytest.mark.parametrize('where', ['client', 'put'])
+    def test_cancel_during_placement_stays_canceled(self, tmp_path, where):
+        plugin, ps, pilot, tasks = self._setup(tmp_path, members=[
+            _member('m_x', shared_fs=False, scratch_base='/remote')])
+        notified = []
+        real_notify = plugin._notify_task
+        loop_box = {}
+
+        def notify(pool_state, task):
+            notified.append((task.task_id, task.state))
+            real_notify(pool_state, task)
+
+        def cancel_first():
+            done = threading.Event()
+            fut  = asyncio.run_coroutine_threadsafe(
+                plugin._cancel_task(ps, tasks[0]), loop_box['loop'])
+            fut.add_done_callback(lambda _f: done.set())
+            assert done.wait(5)
+
+        async def get_staging(*_a, **_kw):
+            if where == 'client':
+                await plugin._cancel_task(ps, tasks[0])
+                return None
+            stg = MagicMock()
+
+            def put(src, dst, _overwrite):
+                if '/t.1/' in dst:
+                    cancel_first()
+                    raise ValueError('put failed')
+                return {}
+            stg.put = MagicMock(side_effect=put)
+            return stg
+
+        async def drive():
+            loop_box['loop'] = asyncio.get_running_loop()
+            with patch.object(plugin, '_notify_task', side_effect=notify), \
+                 patch.object(plugin, '_cancel_rhapsody_tasks',
+                              new=AsyncMock()), \
+                 patch.object(plugin, '_get_staging_client',
+                              side_effect=get_staging), \
+                 patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=MagicMock())):
+                await plugin._do_rhapsody_submit(ps, tasks, pilot)
+        asyncio.run(drive())
+        assert tasks[0].state == TASK_CANCELED
+        assert [n for n in notified if n[0] == 't.1'] == \
+            [('t.1', TASK_CANCELED)]
+        if where == 'client':
+            assert tasks[1].state == TASK_FAILED
+        assert pilot.in_flight == sum(
+            1 for t in ps.tasks.values()
+            if t.state == TASK_RUNNING and t.pilot_id == pilot.pid)
+
+
+class TestPutLoopAndSuspectTick:
+
+    _setup = TestUndeliveredRequeue._setup
+
+    def test_task_cancelled_during_an_earlier_put_gets_no_put(self, tmp_path):
+        plugin, ps, pilot, tasks = self._setup(tmp_path, members=[
+            _member('m_x', shared_fs=False, scratch_base='/remote')])
+        loop_box = {}
+        puts     = []
+
+        def put(src, dst, _overwrite):
+            puts.append(dst)
+            if '/t.1/' in dst:                   # t.2 is cancelled meanwhile
+                done = threading.Event()
+                fut  = asyncio.run_coroutine_threadsafe(
+                    plugin._cancel_task(ps, tasks[1]), loop_box['loop'])
+                fut.add_done_callback(lambda _f: done.set())
+                assert done.wait(5)
+            return {}
+        stg = MagicMock()
+        stg.put = MagicMock(side_effect=put)
+
+        async def drive():
+            loop_box['loop'] = asyncio.get_running_loop()
+            with patch.object(plugin, '_cancel_rhapsody_tasks',
+                              new=AsyncMock()), \
+                 patch.object(plugin, '_get_staging_client',
+                              new=AsyncMock(return_value=stg)), \
+                 patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=MagicMock())):
+                await plugin._do_rhapsody_submit(ps, tasks, pilot)
+        asyncio.run(drive())
+        assert tasks[1].state == TASK_CANCELED
+        assert not any('/t.2/' in d for d in puts), puts
+
+    def test_suspect_pilot_with_backlog_submits_no_pilot(self, tmp_path):
+        from radical.orbit import plugin_task_dispatcher as ptd
+        plugin, ps, pilot, tasks = self._setup(tmp_path)
+        plugin._sessions['A'] = MagicMock()
+        ticks = []
+
+        async def drive():
+            for t in tasks:                      # a backlog, nothing running
+                plugin._requeue_tasks(ps, [t], pilot, 'test')
+            plugin._participants = {
+                pilot.child_endpoint_name: {'liveness': 'suspect'}}
+            plugin._reconcile_pilots_for(ps, plugin._participants)
+            assert not pilot.accepting_new_tasks
+            with patch.object(ptd, '_TICK_INTERVAL_SEC', 0.01), \
+                 patch.object(ps.policy, 'on_tick',
+                              side_effect=lambda *a: ticks.append(1)), \
+                 patch.object(plugin, '_do_pilot_submit',
+                              new=AsyncMock()) as submit:
+                t = asyncio.get_running_loop().create_task(
+                    plugin._housekeeping())
+                await asyncio.sleep(0.1)
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+                return submit
+        submit = asyncio.run(drive())
+        assert not ticks
+        submit.assert_not_called()
+
+
+class TestAbsentPilots:
+
+    def _replayed(self, tmp_path):
+        '''A pool with one ACTIVE pilot, written to disk, then a "restarted"
+        dispatcher replaying it.'''
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _register(client, plugin, body={
+            'sid': 'A', 'lifetime': 'persistent',
+            'pools': [_class_pool_dict([
+                _member('m_x', scratch_base=str(tmp_path / 'mx'))])]})
+        ps = _pool(plugin, sid, 'fed')
+        ps.pilots['p.1'] = PilotRecord(
+            pid='p.1', pool='fed', owning_sid=sid, size_key='d',
+            rhapsody_backend='concurrent', state=PILOT_ACTIVE,
+            member_id='m_x', endpoint_name='ep_m_x',
+            attributes={'software': ['x']}, nodes=1, cpus_per_node=4,
+            child_endpoint_name='fed_m_x_p.1', capacity=4,
+            walltime_deadline=time.time() + 3600)
+        with patch.object(ps.policy, 'pick_dispatch', return_value=None):
+            client.post(f'{plugin.namespace}/submit/{sid}', json={
+                'pool': 'fed', 'task_id': 't.1', 'cmd': ['/bin/echo']})
+        ps.persist()
+        _, plugin2 = _make_plugin(tmp_path)
+        ps2 = _pool(plugin2, 'A', 'fed')
+        return plugin2, ps2, ps2.pilots['p.1']
+
+    def test_replayed_pilot_waits_for_its_endpoint(self, tmp_path):
+        plugin, ps, pilot = self._replayed(tmp_path)
+        assert pilot.state == PILOT_ACTIVE
+        assert not pilot.accepting_new_tasks
+        assert pilot.free_capacity() == 0
+        assert 'p.1' in plugin._absent_since
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(return_value=[])
+
+        async def drive(participants):
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)):
+                plugin._drain_pending(ps)
+                plugin._reconcile_pilots_for(ps, participants)
+                await asyncio.sleep(0.05)
+        asyncio.run(drive({}))                       # still absent
+        assert ps.tasks['t.1'].state == TASK_QUEUED
+        rh.submit_tasks.assert_not_called()
+        asyncio.run(drive({'fed_m_x_p.1': {'liveness': 'present'}}))
+        assert pilot.accepting_new_tasks
+        assert 'p.1' not in plugin._absent_since
+        assert ps.tasks['t.1'].state == TASK_RUNNING
+        rh.submit_tasks.assert_called_once()
+
+    def test_absent_in_topology_pauses_without_failing(self, tmp_path):
+        plugin, ps, pilot = self._replayed(tmp_path)
+        _present(plugin, ps)
+        assert pilot.accepting_new_tasks
+        plugin._reconcile_pilots_for(ps, {})
+        assert pilot.state == PILOT_ACTIVE
+        assert not pilot.accepting_new_tasks
+        assert 'p.1' in plugin._absent_since
+
+    def test_absent_past_grace_fails_the_pilot_and_requeues(self, tmp_path):
+        from radical.orbit import plugin_task_dispatcher as ptd
+        plugin, ps, pilot = self._replayed(tmp_path)
+        task = ps.tasks['t.1']
+        pilot.accepting_new_tasks = True
+        assert plugin._claim(ps, task, pilot)
+        pilot.accepting_new_tasks = False
+        since = plugin._absent_since['p.1']
+        plugin._expire_absent_pilots(since + ptd._ABSENT_GRACE_SEC - 1)
+        assert pilot.state == PILOT_ACTIVE
+        plugin._expire_absent_pilots(since + ptd._ABSENT_GRACE_SEC + 1)
+        assert pilot.state == PILOT_FAILED
+        assert task.state  == TASK_QUEUED
+        assert task.task_id == 't.1'
+        assert 'p.1' not in plugin._absent_since
+
+    @pytest.mark.parametrize('adopted, deadline_passed',
+                             [(True, False), (False, True)])
+    def test_absent_past_grace_done(self, tmp_path, adopted,
+                                    deadline_passed):
+        from radical.orbit import plugin_task_dispatcher as ptd
+        plugin, ps, pilot = self._replayed(tmp_path)
+        pilot.adopted = adopted
+        if deadline_passed:
+            pilot.walltime_deadline = time.time() - 1
+        since = plugin._absent_since['p.1']
+        plugin._expire_absent_pilots(since + ptd._ABSENT_GRACE_SEC + 1)
+        assert pilot.state == PILOT_DONE
+
+    def test_present_restarts_the_absence_clock(self, tmp_path):
+        plugin, ps, pilot = self._replayed(tmp_path)
+        _present(plugin, ps)
+        assert 'p.1' not in plugin._absent_since
+        before = time.time()
+        plugin._reconcile_pilots_for(ps, {})
+        assert plugin._absent_since['p.1'] >= before
+
+    def test_no_new_pilot_while_paused(self, tmp_path):
+        plugin, ps, pilot = self._replayed(tmp_path)
+        assert plugin._has_absent_pilot(ps)
+        _present(plugin, ps)
+        assert not plugin._has_absent_pilot(ps)
+
+    def test_housekeeping_skips_tick_while_absent(self, tmp_path):
+        from radical.orbit import plugin_task_dispatcher as ptd
+        plugin, ps, pilot = self._replayed(tmp_path)
+        plugin._sessions['A'] = MagicMock()
+        ticks = []
+
+        async def drive():
+            with patch.object(ptd, '_TICK_INTERVAL_SEC', 0.01), \
+                 patch.object(ps.policy, 'on_tick',
+                              side_effect=lambda *a: ticks.append(1)):
+                t = asyncio.get_running_loop().create_task(
+                    plugin._housekeeping())
+                await asyncio.sleep(0.1)
+                assert not ticks
+                plugin._reconcile_pilots_for(
+                    ps, {'fed_m_x_p.1': {'liveness': 'present'}})
+                await asyncio.sleep(0.1)
+                t.cancel()
+                try:
+                    await t
+                except asyncio.CancelledError:
+                    pass
+        asyncio.run(drive())
+        assert ticks
+
+    def test_member_removal_pause_survives_present(self, tmp_path):
+        plugin, ps, pilot = self._replayed(tmp_path)
+        ps.config.members.pop('m_x')
+        _present(plugin, ps)
+        assert not pilot.accepting_new_tasks
+
+
+class TestRhapsodyAcceptedUids:
+
+    def test_failing_batch_reports_the_acked_uids(self):
+        from radical.orbit import plugin_rhapsody as prh
+        rh = prh.RhapsodyClient(MagicMock(), '/rhapsody')
+        rh._sid = 'rs.1'
+        ok = MagicMock(is_error=False)
+        ok.json = MagicMock(return_value=[{'uid': 'a'}])
+        calls = {'n': 0}
+
+        def post(*_a, **_kw):
+            calls['n'] += 1
+            if calls['n'] == 1:
+                return ok
+            raise ConnectionError('transport gone')
+        rh._http.post = MagicMock(side_effect=post)
+        tasks = [{'uid': 'a', 'executable': 'x' * 100},
+                 {'uid': 'b', 'executable': 'y' * 100}]
+        with patch.object(prh, 'WS_PAYLOAD_LIMIT', 150):
+            with pytest.raises(ConnectionError) as ei:
+                rh.submit_tasks(tasks)
+        assert ei.value.accepted_uids == ['a']
+
+
+# ---------------------------------------------------------------------------
+# #149 slice: child sessions re-attached by sid, RUNNING tasks re-read when a
+# pilot comes back, stale copies cancelled on a returning endpoint
+# ---------------------------------------------------------------------------
+
+def _resp(status, body):
+    import json as _json
+    return {'status' : status,
+            'headers': {'content-type': 'application/json'},
+            'body'   : _json.dumps(body).encode()}
+
+
+class _SessionCaller:
+    '''A broker caller that plays a child endpoint's session routes: the
+    touch probe answers "unknown session" (so the child is touchable), and
+    ``register_session`` answers from *register* (a list of answers, one
+    per call: a sid string, a response dict, or ``None`` for "reconnect to
+    the requested sid, else mint one").  Records each register
+    body.'''
+
+    def __init__(self, register):
+        self.register = list(register)
+        self.bodies   = []
+        self.calls    = []
+
+    def call_threadsafe(self, dst, method, path, body=b'', **_kw):
+        import concurrent.futures
+        import json as _json
+        self.calls.append((dst, method, path))
+        fut = concurrent.futures.Future()
+        if '/touch/' in path:
+            fut.set_result(_resp(404, {'detail': 'unknown session id'}))
+        elif path.endswith('/register_session'):
+            try:
+                self.bodies.append(_json.loads(body or b'{}'))
+            except ValueError:
+                self.bodies.append(msgpack.unpackb(body, raw=False))
+            ans = self.register.pop(0)
+            if ans is None:            # reconnect if asked, else a new sid
+                ans = self.bodies[-1].get('sid') or f'rs.new{len(self.bodies)}'
+            if isinstance(ans, str):
+                ans = _resp(200, {'sid': ans, 'status': 'ready'})
+            fut.set_result(ans)
+        else:
+            fut.set_result(_resp(200, {}))
+        return fut
+
+
+class TestChildSessionMap:
+
+    def test_sid_is_saved_and_reattached_after_restart(self, tmp_path):
+        caller = _SessionCaller(['rs.1', 'rs.1'])
+        _, plugin = _make_plugin(tmp_path, broker_caller=caller)
+        rh = asyncio.run(plugin._get_rhapsody_client('ep_c', 'concurrent'))
+        assert rh is not None and rh.sid == 'rs.1'
+        assert 'sid' not in caller.bodies[0]
+        # a restarted dispatcher: empty cache, the same state root
+        _, plugin2 = _make_plugin(tmp_path, broker_caller=caller)
+        rh2 = asyncio.run(plugin2._get_rhapsody_client('ep_c', 'concurrent'))
+        assert caller.bodies[1].get('sid') == 'rs.1'
+        assert rh2.sid == 'rs.1'
+
+    def test_ended_saved_sid_registers_a_new_session(self, tmp_path):
+        caller = _SessionCaller(['rs.1',
+                                 _resp(410, {'detail': 'session ended'}),
+                                 'rs.2'])
+        _, plugin = _make_plugin(tmp_path, broker_caller=caller)
+        asyncio.run(plugin._get_rhapsody_client('ep_c', 'concurrent'))
+        _, plugin2 = _make_plugin(tmp_path, broker_caller=caller)
+        rh2 = asyncio.run(plugin2._get_rhapsody_client('ep_c', 'concurrent'))
+        assert rh2 is not None and rh2.sid == 'rs.2'
+        assert caller.bodies[1].get('sid') == 'rs.1'
+        assert 'sid' not in caller.bodies[2]
+        _, plugin3 = _make_plugin(tmp_path, broker_caller=caller)
+        assert plugin3._child_sids == {'ep_c|concurrent': 'rs.2'}
+
+    def test_concurrent_misses_register_one_session(self, tmp_path):
+        caller = _SessionCaller(['rs.1', 'rs.2'])
+        _, plugin = _make_plugin(tmp_path, broker_caller=caller)
+
+        async def both():
+            return await asyncio.gather(
+                plugin._get_rhapsody_client('ep_c', 'concurrent'),
+                plugin._get_rhapsody_client('ep_c', 'concurrent'))
+        a, b = asyncio.run(both())
+        assert a is b
+        assert len(caller.bodies) == 1
+
+    def test_cancel_after_restart_reaches_the_saved_session(self, tmp_path):
+        caller = _SessionCaller(['rs.1', None])
+        _, plugin = _make_plugin(tmp_path, broker_caller=caller)
+        asyncio.run(plugin._get_rhapsody_client('ep_c', 'concurrent'))
+        _, plugin2 = _make_plugin(tmp_path, broker_caller=caller)
+        pilot = PilotRecord(pid='p.9', pool='fed', size_key='d',
+                            rhapsody_backend='concurrent',
+                            child_endpoint_name='ep_c')
+        asyncio.run(plugin2._cancel_rhapsody_tasks(pilot, ['t.1']))
+        assert ('ep_c', 'POST', '/rhapsody/cancel/rs.1/t.1') in caller.calls
+
+
+class TestReconcileRunning:
+
+    _replayed = TestAbsentPilots._replayed
+
+    def _running(self, tmp_path):
+        '''A replayed pilot whose task t.1 is RUNNING on it (uid mapped),
+        paused and absent, as after a broker restart.'''
+        plugin, ps, pilot = self._replayed(tmp_path)
+        task = ps.tasks['t.1']
+        pilot.accepting_new_tasks = True
+        assert plugin._claim(ps, task, pilot)
+        pilot.accepting_new_tasks = False
+        task.rhapsody_uid = 't.1'
+        plugin._uid_to_task['t.1'] = ('A', 'fed', 't.1')
+        return plugin, ps, pilot, task
+
+    @staticmethod
+    def _come_back(plugin, ps, rh, settle=0.05):
+        async def drive():
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)):
+                plugin._reconcile_pilots_for(
+                    ps, {'fed_m_x_p.1': {'liveness': 'present'}})
+                await asyncio.sleep(settle)
+        asyncio.run(drive())
+
+    def test_finished_during_outage_goes_done_once(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        rh = MagicMock()
+        rh.get_task = MagicMock(return_value={
+            'uid': 't.1', 'state': 'DONE', 'exit_code': 0, 'stdout': 'ok',
+            'task_backend_specific_kwargs': {'cwd': '/x'}})
+        with patch.object(plugin, '_dispatch_notify') as notify:
+            self._come_back(plugin, ps, rh)
+            assert task.state     == TASK_DONE
+            assert task.exit_code == 0
+            assert pilot.in_flight == 0
+            assert 't.1' not in plugin._uid_to_task
+            done = [c for c in notify.call_args_list
+                    if c.args[0] == 'task_status'
+                    and c.args[1].get('state') == TASK_DONE]
+            assert len(done) == 1
+            plugin._on_task_status({'uid': 't.1', 'state': 'DONE'})
+            done = [c for c in notify.call_args_list
+                    if c.args[0] == 'task_status'
+                    and c.args[1].get('state') == TASK_DONE]
+            assert len(done) == 1
+
+    def test_unknown_task_is_requeued(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        e = RuntimeError('HTTP 404 — task t.1 not found (finished tasks are '
+                         'kept for 3600 s)')
+        e.status_code = 404
+        rh = MagicMock()
+        rh.get_task = MagicMock(side_effect=e)
+        self._come_back(plugin, ps, rh)
+        assert task.state    == TASK_QUEUED
+        assert task.pilot_id is None
+        assert task.requeues == 0
+        assert pilot.in_flight == 0
+        assert 't.1' not in plugin._uid_to_task
+
+    @pytest.mark.parametrize('status', [503, 409])
+    def test_transient_error_is_retried(self, tmp_path, status):
+        from radical.orbit import plugin_task_dispatcher as ptd
+        plugin, ps, pilot, task = self._running(tmp_path)
+        e = RuntimeError(f'HTTP {status}')
+        e.status_code = status
+        rh = MagicMock()
+        rh.get_task = MagicMock(side_effect=[
+            e, {'uid': 't.1', 'state': 'DONE', 'exit_code': 0}])
+        with patch.object(ptd, '_RECONCILE_BACKOFF', (0.01, 0.01, 0.01)):
+            self._come_back(plugin, ps, rh, settle=0.2)
+        assert task.state == TASK_DONE
+        assert rh.get_task.call_count == 2
+
+    def test_gives_up_after_the_backoff(self, tmp_path, caplog):
+        from radical.orbit import plugin_task_dispatcher as ptd
+        plugin, ps, pilot, task = self._running(tmp_path)
+        e = RuntimeError('HTTP 503')
+        e.status_code = 503
+        rh = MagicMock()
+        rh.get_task = MagicMock(side_effect=e)
+        with patch.object(ptd, '_RECONCILE_BACKOFF', (0.01, 0.01, 0.01)), \
+                caplog.at_level('WARNING'):
+            self._come_back(plugin, ps, rh, settle=0.3)
+        assert task.state == TASK_RUNNING
+        assert rh.get_task.call_count == 4
+        assert 'giving up' in caplog.text
+        assert 'p.1' not in plugin._reconciling
+
+    def test_redispatch_during_the_read_is_left_alone(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+
+        def moved(uid):
+            # the task was requeued and dispatched again meanwhile
+            task.started_at = (task.started_at or 0) + 1.0
+            return {'uid': uid, 'state': 'DONE', 'exit_code': 0}
+        rh = MagicMock()
+        rh.get_task = MagicMock(side_effect=moved)
+        self._come_back(plugin, ps, rh)
+        assert task.state == TASK_RUNNING
+        assert 't.1' in plugin._uid_to_task
+
+    def test_submit_in_flight_is_skipped(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        plugin._submitting.add('t.1')
+        rh = MagicMock()
+        self._come_back(plugin, ps, rh)
+        rh.get_task.assert_not_called()
+        assert task.state == TASK_RUNNING
+
+    def test_large_output_is_trimmed(self, tmp_path):
+        from radical.orbit.plugin_base import resolve_frame_cap
+        from radical.orbit.plugin_rhapsody import OUTPUT_RATIO
+        plugin, ps, pilot, task = self._running(tmp_path)
+        limit = resolve_frame_cap(plugin._app) // OUTPUT_RATIO
+        rh = MagicMock()
+        rh.get_task = MagicMock(return_value={
+            'uid': 't.1', 'state': 'FAILED', 'exit_code': 1,
+            'stdout': 'a' * (limit * 2), 'stderr': 'short',
+            'task_backend_specific_kwargs': {'cwd': '/x'}})
+        seen = []
+        orig = plugin._on_task_status
+        with patch.object(plugin, '_on_task_status',
+                          side_effect=lambda d: (seen.append(d), orig(d))):
+            self._come_back(plugin, ps, rh)
+        assert len(seen) == 1
+        payload = seen[0]
+        assert payload['stdout_truncated'] is True
+        assert len(payload['stdout'].encode()) <= limit
+        assert payload['stderr'] == 'short'
+        assert 'task_backend_specific_kwargs' not in payload
+        assert task.state == TASK_FAILED
+
+    def test_pilot_that_never_left_is_not_reread(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        pilot.accepting_new_tasks = True
+        plugin._absent_since.pop('p.1', None)
+        rh = MagicMock()
+        self._come_back(plugin, ps, rh)
+        rh.get_task.assert_not_called()
+
+    def test_trigger_during_a_pass_runs_another(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        calls = []
+
+        def read(uid):
+            calls.append(uid)
+            if len(calls) == 1:
+                # another `present` arrives while this pass reads
+                plugin._schedule_reconcile(ps, pilot)
+            return {'uid': uid, 'state': 'RUNNING'}
+        rh = MagicMock()
+        rh.get_task = MagicMock(side_effect=read)
+
+        async def drive():
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)):
+                plugin._schedule_reconcile(ps, pilot)
+                plugin._schedule_reconcile(ps, pilot)   # before it starts
+                await asyncio.sleep(0.1)
+        asyncio.run(drive())
+        assert rh.get_task.call_count == 2
+        assert not plugin._reconciling
+
+
+class TestOrphanCancel:
+
+    _running = TestReconcileRunning._running
+    _replayed = TestAbsentPilots._replayed
+
+    def _expired(self, tmp_path):
+        from radical.orbit import plugin_task_dispatcher as ptd
+        plugin, ps, pilot, task = self._running(tmp_path)
+        since = plugin._absent_since['p.1']
+        plugin._expire_absent_pilots(since + ptd._ABSENT_GRACE_SEC + 1)
+        assert pilot.state == PILOT_FAILED
+        assert task.state  == TASK_QUEUED
+        assert plugin._orphaned == {'fed_m_x_p.1': [('concurrent', ['t.1'])]}
+        return plugin, ps, pilot, task
+
+    def _endpoint_back(self, plugin, rh):
+        async def drive():
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)):
+                await plugin.on_topology_change(
+                    {'fed_m_x_p.1': {'liveness': 'present', 'plugins': {}}})
+                await asyncio.sleep(0.05)
+        asyncio.run(drive())
+
+    def test_returning_endpoint_gets_its_stale_copies_cancelled(self,
+                                                               tmp_path):
+        plugin, ps, pilot, task = self._expired(tmp_path)
+        rh = MagicMock()
+        self._endpoint_back(plugin, rh)
+        rh.cancel_task.assert_called_once_with('t.1')
+        assert not plugin._orphaned
+        assert not plugin._orphan_cancelling
+
+    def _cancel_while(self, plugin, ps, task, client):
+        with patch.object(plugin, '_get_rhapsody_client', new=client):
+            asyncio.run(plugin._cancel_task(ps, task))
+        assert task.state == TASK_CANCELED
+
+    def test_a_cancel_before_the_endpoint_reconnects_is_delivered_later(
+            self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        self._cancel_while(plugin, ps, task, AsyncMock(return_value=None))
+        rh = MagicMock()
+        self._endpoint_back(plugin, rh)
+        rh.cancel_task.assert_called_once_with('t.1')
+        assert not plugin._orphaned
+
+    def test_an_undelivered_cancel_call_is_delivered_later(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        bad = MagicMock()
+        bad.cancel_task.side_effect = TimeoutError()
+        self._cancel_while(plugin, ps, task, AsyncMock(return_value=bad))
+        rh = MagicMock()
+        self._endpoint_back(plugin, rh)
+        rh.cancel_task.assert_called_once_with('t.1')
+
+    def test_an_endpoint_back_during_the_cancel_is_retried_once(self,
+                                                                tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        rh = MagicMock()
+        rh.cancel_task.side_effect = TimeoutError()
+
+        async def drive():
+            plugin._participants = {'fed_m_x_p.1': {'liveness': 'present'}}
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)):
+                await plugin._cancel_task(ps, task)
+                await asyncio.sleep(0.1)
+        asyncio.run(drive())
+        assert rh.cancel_task.call_count == 2
+        assert not plugin._orphaned
+
+    def test_a_delivered_cancel_is_not_queued(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        rh = MagicMock()
+        self._cancel_while(plugin, ps, task, AsyncMock(return_value=rh))
+        rh.cancel_task.assert_called_once_with('t.1')
+        assert not plugin._orphaned
+
+    def _second_pilot(self, ps, **kw):
+        kw = {'pid': 'p.2', 'state': PILOT_ACTIVE, **kw}
+        p2 = PilotRecord(
+            pool='fed', owning_sid='A', size_key='d',
+            rhapsody_backend='concurrent',
+            member_id='m_x', endpoint_name='ep_m_x',
+            attributes={'software': ['x']}, nodes=1, cpus_per_node=4,
+            child_endpoint_name='fed_m_x_p.1', capacity=4,
+            walltime_deadline=time.time() + 3600, **kw)
+        ps.pilots[p2.pid] = p2
+        return p2
+
+    def _gated(self, tmp_path, during, n_queued=1, pilot_kw=None):
+        """The endpoint returns while p.2 is on it; *during* runs (on the
+        loop) while the orphan cancel is held in flight."""
+        plugin, ps, pilot, task = self._expired(tmp_path)
+        p2 = self._second_pilot(ps, **(pilot_kw or {}))
+        for i in range(n_queued - 1):
+            ps.tasks[f'q.{i}'] = TaskRecord(
+                task_id=f'q.{i}', pool='fed', owning_sid='A',
+                cmd=['/bin/echo'], cwd='/tmp', state=TASK_QUEUED)
+        started, release = threading.Event(), threading.Event()
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(return_value=[])
+
+        def cancel(_uid):
+            started.set()
+            assert release.wait(5)
+        rh.cancel_task = MagicMock(side_effect=cancel)
+
+        async def drive():
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)):
+                await plugin.on_topology_change(
+                    {'fed_m_x_p.1': {'liveness': 'present',
+                                     'plugins': {'rhapsody': {}}}})
+                try:
+                    assert await asyncio.to_thread(started.wait, 5)
+                    await during(plugin, ps, p2, rh)
+                finally:
+                    release.set()
+                await asyncio.sleep(0.1)
+        asyncio.run(drive())
+        assert not plugin._orphan_cancelling
+        return plugin, ps, p2, rh
+
+    def test_drain_does_not_spin_while_stale_copies_are_cancelled(
+            self, tmp_path):
+        async def during(plugin, ps, p2, rh):
+            assert p2.accepting_new_tasks is False
+            pick = ps.policy.pick_dispatch
+            with patch.object(ps.policy, 'pick_dispatch',
+                              side_effect=pick) as picks:
+                plugin._drain_pending(ps)
+            assert picks.call_count == 1
+            # a repeated ``present`` must not lift the gate
+            await plugin.on_topology_change(
+                {'fed_m_x_p.1': {'liveness': 'present',
+                                 'plugins': {'rhapsody': {}}}})
+            assert p2.accepting_new_tasks is False
+            assert plugin._has_absent_pilot(ps)
+            rh.submit_tasks.assert_not_called()
+        plugin, ps, p2, rh = self._gated(tmp_path, during, n_queued=40)
+        assert p2.accepting_new_tasks is True
+        assert p2.in_flight == 4
+        rh.submit_tasks.assert_called_once()
+
+    def test_gate_end_leaves_a_suspect_pilot_paused(self, tmp_path):
+        async def during(plugin, ps, p2, rh):
+            await plugin.on_topology_change(
+                {'fed_m_x_p.1': {'liveness': 'suspect',
+                                 'plugins': {'rhapsody': {}}}})
+        _, _, p2, rh = self._gated(tmp_path, during)
+        assert p2.accepting_new_tasks is False
+        rh.submit_tasks.assert_not_called()
+
+    def test_gate_end_leaves_a_removed_members_pilot_paused(self, tmp_path):
+        async def during(plugin, ps, p2, rh):
+            ps.config.members.pop('m_x')
+        _, _, p2, rh = self._gated(tmp_path, during)
+        assert p2.accepting_new_tasks is False
+        rh.submit_tasks.assert_not_called()
+
+    def test_pilot_activated_during_the_cancel_waits(self, tmp_path):
+        async def during(plugin, ps, p2, rh):
+            assert p2.state == PILOT_ACTIVE
+            assert p2.accepting_new_tasks is False
+            rh.submit_tasks.assert_not_called()
+        _, _, p2, rh = self._gated(tmp_path, during,
+                                   pilot_kw={'state': PILOT_PENDING})
+        assert p2.accepting_new_tasks is True
+        rh.submit_tasks.assert_called_once()
+
+
+class TestAttemptUids:
+
+    _running  = TestReconcileRunning._running
+    _replayed = TestAbsentPilots._replayed
+
+    @staticmethod
+    def _dispatch(plugin, ps, task, pilot):
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(return_value=[])
+
+        async def drive():
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)):
+                pilot.accepting_new_tasks = True
+                assert plugin._claim(ps, task, pilot)
+                ps.persist()
+                await plugin._do_rhapsody_submit(ps, [task], pilot)
+                await asyncio.sleep(0.05)
+        asyncio.run(drive())
+        return rh.submit_tasks.call_args.args[0][0]['uid']
+
+    @pytest.mark.parametrize('state', ['CANCELED', 'DONE'])
+    def test_stale_event_leaves_the_redispatch_alone(self, tmp_path, state):
+        plugin, ps, pilot = self._replayed(tmp_path)
+        task = ps.tasks['t.1']
+        assert self._dispatch(plugin, ps, task, pilot) == 't.1.1'
+        plugin._requeue_tasks(ps, [task], pilot, 'test')
+        assert self._dispatch(plugin, ps, task, pilot) == 't.1.2'
+        plugin._on_task_status({'uid': 't.1.1', 'state': state})
+        assert task.state == TASK_RUNNING
+        with patch.object(plugin, '_dispatch_notify') as notify:
+            plugin._on_task_status({'uid': 't.1.2', 'state': 'DONE'})
+        assert task.state == TASK_DONE
+        assert notify.call_args.args[1]['task_id'] == 't.1'
+
+    def test_attempt_survives_a_restart(self, tmp_path):
+        plugin, ps, pilot = self._replayed(tmp_path)
+        assert self._dispatch(plugin, ps, ps.tasks['t.1'], pilot) == 't.1.1'
+        ps.persist()
+        _, plugin2 = _make_plugin(tmp_path)
+        ps2  = _pool(plugin2, 'A', 'fed')
+        task = ps2.tasks['t.1']
+        p1   = ps2.pilots['p.1']
+        assert plugin2._uid_to_task == {'t.1.1': ('A', 'fed', 't.1')}
+        plugin2._requeue_tasks(ps2, [task], p1, 'test')
+        assert self._dispatch(plugin2, ps2, task, p1) == 't.1.2'
+
+    @pytest.mark.parametrize('dialect', [False, True])
+    def test_a_rerun_of_a_cancelled_task_gets_a_new_uid(self, tmp_path,
+                                                       dialect):
+        plugin, ps, pilot = self._replayed(tmp_path)
+        client, tid = TestClient(plugin._app), 't.1'
+        _register(client, plugin, body={'sid': 'A',
+                                        'lifetime': 'persistent'})
+        if dialect:
+            tid, base = 'd.1', 'd.1.A'
+            body = {'tasks': [{'uid': tid, 'pool': 'fed', 'cwd': '/tmp',
+                               'executable': '/bin/echo'}]}
+            url = [r.path for r in plugin._app.router.routes
+                   if 'submit' in getattr(r, 'path', '')
+                   and r.path != f'{plugin.namespace}/submit/{{sid}}'][0] \
+                .replace('{sid}', 'A')
+        else:
+            base = 't.1'
+            body = {'pool': 'fed', 'task_id': tid, 'cmd': ['/bin/echo']}
+            url = f'{plugin.namespace}/submit/A'
+        with patch.object(ps.policy, 'pick_dispatch', return_value=None):
+            if dialect:
+                assert client.post(url, json=body).status_code == 200
+            assert self._dispatch(plugin, ps, ps.tasks[tid], pilot) \
+                == f'{base}.1'
+            with patch.object(plugin, '_cancel_rhapsody_tasks',
+                              new=AsyncMock()):
+                asyncio.run(plugin._cancel_task(ps, ps.tasks[tid]))
+            assert client.post(url, json=body).status_code == 200
+        # the old copy's event arrives before, and again after, the dispatch
+        plugin._on_task_status({'uid': f'{base}.1', 'state': 'CANCELED'})
+        assert ps.tasks[tid].state == TASK_QUEUED
+        assert self._dispatch(plugin, ps, ps.tasks[tid], pilot) == f'{base}.2'
+        plugin._on_task_status({'uid': f'{base}.1', 'state': 'CANCELED'})
+        assert ps.tasks[tid].state == TASK_RUNNING
+
+    def test_a_task_of_the_old_uid_scheme_still_completes(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)   # uid 't.1'
+        task.attempt = 0
+        ps.persist()
+        path = ps.state_dir / 'state.json'
+        path.write_text(path.read_text().replace('"attempt"', '"gone"'))
+        _, plugin2 = _make_plugin(tmp_path)
+        t2 = _pool(plugin2, 'A', 'fed').tasks['t.1']
+        assert t2.attempt == 0
+        plugin2._on_task_status({'uid': 't.1', 'state': 'DONE'})
+        assert t2.state == TASK_DONE
+
+
+class TestEndedChildSession:
+
+    _running  = TestReconcileRunning._running
+    _replayed = TestAbsentPilots._replayed
+    _KEY      = ('fed_m_x_p.1', 'rhapsody', 'concurrent')
+
+    @staticmethod
+    def _error(status, text):
+        e = RuntimeError(f'HTTP {status} — {text}')
+        e.status_code = status
+        return e
+
+    def _cached(self, plugin, **rh_kw):
+        rh = MagicMock(**rh_kw)
+        plugin._child_clients[self._KEY] = rh
+        plugin._child_sids['fed_m_x_p.1|concurrent'] = 'rs.old'
+        # the dispatcher is wired; the cached client answers everything
+        plugin._broker_caller = MagicMock()
+        return rh
+
+    def _assert_dropped(self, plugin):
+        assert self._KEY not in plugin._child_clients
+        assert 'fed_m_x_p.1|concurrent' not in plugin._child_sids
+
+    @pytest.mark.parametrize('status, text', [
+        (410, 'session ended'), (404, 'unknown session id: rs.old')])
+    def test_reconcile_drops_it_and_requeues(self, tmp_path, status, text):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        self._cached(plugin, **{
+            'get_task.side_effect': self._error(status, text)})
+        pilot.accepting_new_tasks = True
+        assert asyncio.run(plugin._reconcile_pass(ps, pilot))
+        self._assert_dropped(plugin)
+        assert task.state == TASK_QUEUED
+
+    def test_submit_drops_it(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        self._cached(plugin, **{
+            'submit_tasks.side_effect': self._error(410, 'session ended')})
+        asyncio.run(plugin._do_rhapsody_submit(ps, [task], pilot))
+        self._assert_dropped(plugin)
+
+    def test_cancel_drops_it(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        self._cached(plugin, **{
+            'cancel_task.side_effect': self._error(410, 'session ended')})
+        asyncio.run(plugin._cancel_rhapsody_tasks(pilot, ['t.1']))
+        self._assert_dropped(plugin)
+
+    def test_orphan_cancel_drops_it(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        self._cached(plugin, **{
+            'cancel_task.side_effect': self._error(410, 'session ended')})
+        asyncio.run(plugin._cancel_orphans(
+            'fed_m_x_p.1', [('concurrent', ['t.1'])]))
+        self._assert_dropped(plugin)
+
+    def test_an_unknown_task_keeps_the_client(self, tmp_path):
+        plugin, ps, pilot, task = self._running(tmp_path)
+        rh = self._cached(plugin, **{
+            'get_task.side_effect': self._error(404, 'task t.1 not found')})
+        asyncio.run(plugin._reconcile_pass(ps, pilot))
+        assert plugin._child_clients[self._KEY] is rh
+
+    @pytest.mark.parametrize('saved', [False, True])
+    def test_404_requeues_only_from_the_saved_session(self, tmp_path, saved,
+                                                      caplog):
+        """A task an earlier broker dispatched: without a saved session
+        (first start after an upgrade, a failed map write) a fresh session's
+        404 says nothing about it."""
+        plugin, ps, pilot, task = self._running(tmp_path)
+        self._cached(plugin, **{
+            'get_task.side_effect': self._error(404, 'task t.1 not found')})
+        task.started_at = plugin._started_at - 60
+        if saved:
+            plugin._child_sids_loaded = frozenset(plugin._child_sids)
+        with caplog.at_level('WARNING'):
+            assert asyncio.run(plugin._reconcile_pass(ps, pilot))
+        if saved:
+            assert task.state == TASK_QUEUED
+        else:
+            assert task.state == TASK_RUNNING
+            assert 't.1' in plugin._uid_to_task
+            assert 'left RUNNING' in caplog.text
+
+    def test_saved_map_is_loaded_at_start(self, tmp_path):
+        caller = _SessionCaller(['rs.1'])
+        _, plugin = _make_plugin(tmp_path, broker_caller=caller)
+        asyncio.run(plugin._get_rhapsody_client('ep_c', 'concurrent'))
+        assert plugin._child_sids_loaded == frozenset()
+        _, plugin2 = _make_plugin(tmp_path, broker_caller=caller)
+        assert plugin2._child_sids_loaded == {'ep_c|concurrent'}
