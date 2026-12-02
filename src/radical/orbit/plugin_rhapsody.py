@@ -7,6 +7,7 @@ and monitor compute / AI tasks on endpoint nodes.
 
 import asyncio
 import base64
+import copy
 import functools
 import importlib
 import importlib.util
@@ -118,6 +119,48 @@ except ImportError:
 import cloudpickle as _cp
 import msgpack
 from . import _prof as rprof
+
+
+BACKEND_KWARGS_ENV = 'RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS'
+DEFAULT_BACKENDS   = ('dragon_native',)    # a session's backends when none named
+
+
+def _check_backend_kwargs(value, what: str) -> dict[str, dict]:
+    """Return *value* if it maps backend names to keyword dicts.
+
+    Raises ``ValueError`` naming *what* (the request field or env var)
+    otherwise.  ``None`` is an empty map.
+    """
+    if value is None:
+        return {}
+    if not isinstance(value, dict) or not all(
+            isinstance(k, str) and isinstance(v, dict)
+            for k, v in value.items()):
+        raise ValueError(f"{what} must map backend names to dicts of "
+                         f"constructor keyword arguments")
+    for name, kwargs in value.items():
+        if 'backend_name' in kwargs:     # get_backend's own first parameter
+            raise ValueError(f"{what}: 'backend_name' is not a constructor "
+                             f"keyword argument (backend {name!r})")
+    return value
+
+
+def _resolve_backend_kwargs_env() -> dict[str, dict]:
+    """Read the operator's default backend kwargs from the environment.
+
+    ``$RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS`` holds JSON of the request
+    field's shape.  Read once per plugin; an invalid value logs an error
+    and is ignored, like the other rhapsody env settings, so it cannot fail
+    every later request.
+    """
+    raw = os.environ.get(BACKEND_KWARGS_ENV, '').strip()
+    if not raw:
+        return {}
+    try:
+        return _check_backend_kwargs(json.loads(raw), f"${BACKEND_KWARGS_ENV}")
+    except ValueError as e:          # json.JSONDecodeError included
+        log.error("[rhapsody] invalid $%s ignored: %s", BACKEND_KWARGS_ENV, e)
+        return {}
 
 
 @functools.cache
@@ -265,14 +308,19 @@ class RhapsodySession(PluginSession):
     """
 
     def __init__(self, sid: str, backend_names: list[str] | None = None,
-                 allow_pickled_tasks: bool = True):
+                 allow_pickled_tasks: bool = True,
+                 backend_kwargs: dict[str, dict] | None = None):
         """
         Initialize a RhapsodySession.
 
         Args:
             sid (str):  Unique session identifier.
             backend_names (list[str] | None):
-                Backends to configure.  Defaults to ``['dragon_v3']``.
+                Backends to configure.  Defaults to ``['dragon_native']``.
+            backend_kwargs (dict[str, dict] | None):
+                Constructor keyword arguments per backend name, passed to
+                ``rhapsody.get_backend`` (e.g. ``{'dragon_v3':
+                {'batch_kwargs': {'workers_per_node': 8}}}``).
             allow_pickled_tasks (bool):
                 Allow cloudpickle-encoded function tasks.  Defaults to ``True``.
         """
@@ -281,7 +329,8 @@ class RhapsodySession(PluginSession):
         if rh is None:
             raise RuntimeError("rhapsody package is not installed")
 
-        self.backend_names       = backend_names or ['dragon_v3']
+        self.backend_names       = list(backend_names or DEFAULT_BACKENDS)
+        self.backend_kwargs      = backend_kwargs or {}
         self.allow_pickled_tasks = allow_pickled_tasks
         self._rh_session         = None
         self._telemetry          = None
@@ -351,32 +400,54 @@ class RhapsodySession(PluginSession):
             data = {**data, 'sid': self.sid}
         super().notify(topic, data)
 
+    async def _release_backends(self, backends: list) -> None:
+        """Shut down backends no rhapsody session owns yet."""
+        for b in backends:
+            try:
+                if hasattr(b, 'shutdown'):
+                    await b.shutdown()
+            except Exception as e:
+                log.warning("[%s] backend shutdown failed: %s", self._sid, e)
+
     async def initialize(self) -> None:
         """Asynchronously initialize the session and its backends."""
         try:
             backends = []
-            for name in self.backend_names:
-                b = rh.get_backend(name)
-                if hasattr(b, '__await__'):
-                    b = await b
-                backends.append(b)
+            try:
+                for name in self.backend_names:
+                    b = rh.get_backend(name,
+                                       **self.backend_kwargs.get(name, {}))
+                    if hasattr(b, '__await__'):
+                        b = await b
+                    backends.append(b)
 
-            if self._closing:
-                # closed while the backends were created: release them
-                for b in backends:
-                    try:
-                        if hasattr(b, 'shutdown'):
-                            await b.shutdown()
-                    except Exception as e:
-                        log.warning("[%s] backend shutdown failed: %s",
-                                    self._sid, e)
-                raise RuntimeError("session closed during initialization")
+                if self._closing:
+                    # closed while the backends were created
+                    raise RuntimeError("session closed during initialization")
+            except (Exception, asyncio.CancelledError) as e:
+                # a backend failed to build (e.g. a bad kwarg), the session
+                # closed, or init was cancelled: release the ones started.
+                # Unblock waiters first: a cancel during the shielded
+                # release would skip the outer handler.
+                self._init_error = ("session initialization cancelled"
+                                    if isinstance(e, asyncio.CancelledError)
+                                    else str(e))
+                self._init_ready.set()
+                await asyncio.shield(self._release_backends(backends))
+                raise
 
             # Offload the blocking ``rh.Session`` construction to a worker
             # thread (the established ``_prepare_batch`` offload pattern) so it
             # keeps the work loop responsive to other requests during init.
-            rh_session = await asyncio.to_thread(
-                rh.Session, backends=backends, uid=self._sid)
+            # A failed build releases the backends; a cancel leaves them to
+            # the still running thread's session (as before).
+            try:
+                rh_session = await asyncio.to_thread(
+                    rh.Session, backends=backends, uid=self._sid)
+            except Exception:
+                await asyncio.shield(self._release_backends(backends))
+                raise
+
             if self._closing:
                 # closed while the session was being built: the teardown
                 # found nothing to close, so this one is ours to close
@@ -1637,7 +1708,8 @@ class RhapsodyClient(PluginClient):
                          init_timeout: float = 120,
                          sid: str | None = None,
                          ttl: float | None = None,
-                         lifetime: str | None = None):
+                         lifetime: str | None = None,
+                         backend_kwargs: dict[str, dict] | None = None):
         """
         Register a session, optionally specifying backend names.
 
@@ -1649,7 +1721,7 @@ class RhapsodyClient(PluginClient):
 
         Args:
             backends: List of backend names (e.g. ``['dragon_v3']``).
-                      Defaults to ``['dragon_v3']`` on the server side.
+                      Defaults to ``['dragon_native']`` on the server side.
             init_timeout: Seconds to wait for session init (default 120).
             sid:      Reconnect to (or create) this session id; any client
                       holding a sid can reconnect to it.
@@ -1658,6 +1730,14 @@ class RhapsodyClient(PluginClient):
                       for sessions reconnected to after long idle phases.
             lifetime: Legacy policy name (``'ephemeral'`` / ``'persistent'``);
                       prefer *ttl*.
+            backend_kwargs: Constructor keyword arguments per backend
+                      name, e.g. ``{'dragon_v3': {'batch_kwargs':
+                      {'workers_per_node': 8}}}``; each named backend must
+                      be one the session starts.  Replaces the endpoint's
+                      ``$RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS`` entry for
+                      that backend.  Applies only when a new session is
+                      created (ignored with a warning for ``'default'`` and
+                      reconnects).
         """
         has_sse = (self._bc is not None and
                    self._endpoint_id is not None and
@@ -1683,9 +1763,11 @@ class RhapsodyClient(PluginClient):
             # unscoped until the POST returns our sid, then moved to it
             self._register_own(_on_session_status, "session_status", None)
         try:
+            payload = self._session_payload(sid, lifetime, ttl)
+            if backend_kwargs:
+                payload = dict(payload or {}, backend_kwargs=backend_kwargs)
             self._register_and_wait(backends, init_timeout, has_sse,
-                                    outcomes, changed,
-                                    self._session_payload(sid, lifetime, ttl))
+                                    outcomes, changed, payload)
         finally:
             # also when the POST fails: never leave the callback behind
             if has_sse:
@@ -2249,7 +2331,7 @@ class PluginRhapsody(Plugin):
                 {"name": "args", "type": "text", "label": "Arguments (space-separated)",
                  "default": "hello from rhapsody", "css_class": "rh-args"},
                 {"name": "backends", "type": "select", "label": "Backend",
-                 "options": ["dragon_v3", "concurrent"],
+                 "options": ["dragon_native", "dragon_v3", "concurrent"],
                  "css_class": "rh-backends"},
                 {"name": "timeout", "type": "number", "label": "Timeout (s)",
                  "default": "", "css_class": "rh-timeout"},
@@ -2292,6 +2374,9 @@ class PluginRhapsody(Plugin):
         # Endpoint-wide notification coalescing window — resolved once here
         # (not per flush) and handed to every session this plugin creates.
         self._notify_window = _resolve_notify_window()
+
+        # Operator default for backend constructor kwargs, resolved once.
+        self._env_backend_kwargs = _resolve_backend_kwargs_env()
 
         # Endpoint-wide frame budgets — likewise resolved once, from the
         # hosting runtime's *effective* frame cap rather than the protocol
@@ -2336,20 +2421,23 @@ class PluginRhapsody(Plugin):
         # would otherwise be iterated char-by-char and fail only in the
         # background session init, long after the 200 was returned.
         backends = data.get('backends')
-        if backends is not None and not isinstance(backends, list):
+        if backends is not None and (
+                not isinstance(backends, list) or
+                not all(isinstance(b, str) for b in backends)):
             raise HTTPException(
                 status_code=400,
                 detail="'backends' must be a list of backend names")
+        requested = data.get('backend_kwargs')
 
         owner              = self._request_owner(request)
         sid, lifetime, ttl = await self._normalize_session_policy(data)
-        backend_names      = self._backend_names(backends)
 
         self._ensure_cleanup_task()
 
         # Reserved persistent 'default' — created on demand (see the
         # `_ensure_default_session` override), reporting its real status.
         if sid == DEFAULT_SID:
+            self._warn_unused_kwargs(sid, requested)
             session = await self._ensure_default_session()
             self._touch(sid)
             return {"sid": sid, "status": self._session_status(session)}
@@ -2364,15 +2452,32 @@ class PluginRhapsody(Plugin):
         # and the reconnecting client would otherwise wait for a
         # `session_status` notification emitted before it attached.
         if sid in self._sessions:
+            self._warn_unused_kwargs(sid, requested)
             self._touch(sid)
             log.info("[%s] Reconnected session %s", self.instance_name, sid)
             return {"sid": sid,
                     "status": self._session_status(self._sessions[sid])}
 
+        # A new session: `backend_kwargs` must be well-formed and name
+        # backends it starts (a key for any other is most likely a typo).
+        try:
+            requested = _check_backend_kwargs(requested, "'backend_kwargs'")
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e)) from e
+        backend_names = self._backend_names(backends)
+        unknown = set(requested) - set(backend_names or DEFAULT_BACKENDS)
+        if unknown:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'backend_kwargs' names backends the session does "
+                       f"not start: {sorted(unknown)}")
+        backend_kwargs = self._backend_kwargs(requested)
+
         # Build (with the injected profiler) and record, then kick the
         # background init so the HTTP response — and the WebSocket slot — is
         # released immediately, before Dragon is up.
-        session = self._create_session(sid, backend_names=backend_names)
+        session = self._create_session(sid, backend_names=backend_names,
+                                       backend_kwargs=backend_kwargs)
         self._record_session(sid, session, lifetime, ttl, owner)
         log.info("[%s] Registered session %s", self.instance_name, sid)
         asyncio.create_task(self._init_session(sid, session))
@@ -2387,12 +2492,31 @@ class PluginRhapsody(Plugin):
         ``$RADICAL_ORBIT_RHAPSODY_BACKEND`` so the endpoint operator can pick
         the right backend at service launch (e.g. ``concurrent`` on a laptop
         without Dragon).  Returns ``None`` when neither is set so the session
-        falls back to its own default (``dragon_v3``).
+        falls back to its own default (``dragon_native``).
         """
         if backends:
             return backends
         env_backend = os.environ.get('RADICAL_ORBIT_RHAPSODY_BACKEND')
         return [env_backend] if env_backend else None
+
+    def _backend_kwargs(self, requested: dict[str, dict] | None
+                        ) -> dict[str, dict]:
+        """Resolve the backend constructor kwargs for a new session.
+
+        Starts from the operator's default
+        (``$RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS``); a backend named in
+        *requested* replaces the default entry of that backend as a whole.
+        The env value is a default, not a limit.  Deep-copied, so a backend
+        that edits its kwargs cannot change another session's.
+        """
+        return copy.deepcopy({**self._env_backend_kwargs, **(requested or {})})
+
+    def _warn_unused_kwargs(self, sid: str, requested) -> None:
+        """Warn that `backend_kwargs` do not apply to an existing session."""
+        if requested:
+            log.warning("[%s] backend_kwargs ignored for session %s: they"
+                        " apply only when a new session is created",
+                        self.instance_name, sid)
 
     def _create_session(self, sid: str, **kwargs) -> RhapsodySession:
         """Build a session and inject the endpoint's shared profiler,
@@ -2446,7 +2570,8 @@ class PluginRhapsody(Plugin):
             session = self._sessions.get(DEFAULT_SID)
             if session is None:
                 session = self._create_session(
-                    DEFAULT_SID, backend_names=self._backend_names(None))
+                    DEFAULT_SID, backend_names=self._backend_names(None),
+                    backend_kwargs=self._backend_kwargs(None))
                 self._record_session(DEFAULT_SID, session, 'persistent', None)
                 log.info("[%s] Created persistent 'default' session",
                          self.instance_name)
@@ -2475,6 +2600,18 @@ class PluginRhapsody(Plugin):
                 "status": "failed",
                 "error":  str(e),
             }, session=sid)
+        except asyncio.CancelledError:
+            # unblock waiters and tell a client waiting on SSE, instead of
+            # their timeouts (initialize sets these only on some paths)
+            if not session._init_ready.is_set():
+                session._init_error = "session initialization cancelled"
+                session._init_ready.set()
+            self._dispatch_notify("session_status", {
+                "sid":    sid,
+                "status": "failed",
+                "error":  "session initialization cancelled",
+            }, session=sid)
+            raise
 
     # -- route handlers -----------------------------------------------------
 
