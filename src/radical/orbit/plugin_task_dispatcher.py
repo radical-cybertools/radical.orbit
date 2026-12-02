@@ -4,7 +4,7 @@ Task dispatcher plugin — elastic multi-pool task routing for radical.orbit.
 Hosts one :class:`PoolState` per pool.  Each ``PoolState`` owns a dispatch
 policy (resolved from ``PoolConfig.strategy`` through the manual registry
 in :mod:`~radical.orbit.task_dispatcher_policy`; default ``conservative``),
-a pilot ledger + pending task queue (one atomic ``state.json``), and a
+a pilot ledger + pending task queue (one SQLite ``state.db`` per pool), and a
 shared-FS scratch area.
 
 The dispatcher is a **broker-hosted plugin**: it runs on the broker's
@@ -67,7 +67,8 @@ from .task_dispatcher_config            import (
 from .task_dispatcher_match             import NO_MPI_BACKENDS
 from .task_dispatcher_state             import (
     PilotRecord, TaskRecord, PoolStore, node_hours,
-    records_from, read_json, write_json_atomic,
+    read_json, write_json_atomic, pilot_row,
+    PERSIST_FULL, PERSIST_PILOTS, PERSIST_NONE,
     PILOT_PENDING, PILOT_STARTING, PILOT_ACTIVE,
     PILOT_DONE, PILOT_FAILED, PILOT_LIVE_STATES, PILOT_ERROR_MAX,
     TASK_QUEUED, TASK_RUNNING, TASK_DONE, TASK_FAILED, TASK_CANCELED,
@@ -554,7 +555,10 @@ class PoolState:
 
     Distinct from :class:`PoolConfig`, which is the static declaration.
     :class:`PoolState` holds the live fleet, pending queue, and policy
-    instance, and persists everything to one atomic ``state.json``.
+    instance, and persists them to the pool's ``state.db`` as far as its
+    ``persist`` mode asks (see :class:`PoolStore`).  Finished tasks beyond
+    ``config.task_history`` are dropped from memory after a persist;
+    :meth:`get_task` still finds them in the database in ``full`` mode.
 
     Concurrency model: all mutations happen from the plugin's asyncio event
     loop thread, so no in-state locking is needed.
@@ -573,13 +577,25 @@ class PoolState:
         state_dir.mkdir(parents=True, exist_ok=True)
         scratch_base.mkdir(parents=True, exist_ok=True)
 
-        # Single atomic per-pool store: config + pilots + tasks.
-        self.store = PoolStore(state_dir / 'state.json')
-        payload = self.store.load()
-        self.pilots: dict[str, PilotRecord] = records_from(
-            payload.get('pilots'), PilotRecord)
-        self.tasks:  dict[str, TaskRecord]  = records_from(
-            payload.get('tasks'), TaskRecord)
+        # Per-pool SQLite store (none for ``persist: none``).  Recovery
+        # loads the pilots and the live tasks; finished tasks stay on disk.
+        self.store: PoolStore | None = None
+        self.pilots: dict[str, PilotRecord] = {}
+        self.tasks:  dict[str, TaskRecord]  = {}
+        if config.persist != PERSIST_NONE:
+            self.store  = PoolStore(state_dir, config.persist)
+            payload     = self.store.load()
+            self.pilots = payload['pilots']
+            self.tasks  = payload['tasks']
+
+        # What the database last saw: the config, and each pilot's row
+        # (pilots are few, so a changed one is found by comparing rows).
+        self._saved_meta:   dict[str, Any] = {}
+        self._saved_pilots: dict[str, tuple] = {
+            pid: pilot_row(p, config.persist) for pid, p in self.pilots.items()}
+
+        if config.persist == PERSIST_PILOTS:
+            self._forget_unpersisted_tasks()
 
         # A pre-121 pilot record carries no size / endpoint snapshot:
         # backfill it once, here, from its member, so every later reader
@@ -691,7 +707,7 @@ class PoolState:
     def spool_dir(self, task_id: str) -> Path:
         '''Return the broker-local input spool dir for one task.
 
-        Lives under the pool's *state* dir, beside its ``state.json``, so
+        Lives under the pool's *state* dir, beside its ``state.db``, so
         it is broker-local by construction whatever the member's
         filesystem looks like.
         '''
@@ -713,13 +729,90 @@ class PoolState:
             log.warning('task_dispatcher: could not drop spool for %s: %s',
                         task_id, e)
 
-    def persist(self) -> None:
-        '''Rewrite this pool's ``state.json`` atomically.'''
-        self.store.save(self.owning_sid, self.config.to_dict(),
-                        self.pilots, self.tasks)
+    def _forget_unpersisted_tasks(self) -> None:
+        '''``pilots`` mode recovery: no task survived the restart.
+
+        The database holds no task rows (a legacy ``state.json`` is imported
+        without its task map), so the recovered pilots hold no slots either:
+        their persisted ``in_flight`` is 0.  A task that was live before the
+        restart is unknown now, and a client must resubmit it -- the warning
+        below is the reason an operator gets.
+        '''
+        for p in self.pilots.values():
+            p.in_flight = 0
+        if self.pilots:
+            log.warning("task_dispatcher: pool %r (persist: pilots) recovered "
+                        "%d pilot(s) but no tasks: unfinished tasks of the "
+                        "previous run are forgotten and must be resubmitted",
+                        self.config.name, len(self.pilots))
+
+    def get_task(self, task_id: str) -> TaskRecord | None:
+        '''Return one task's record: from memory, else (``full`` mode) from
+        the database -- a finished task dropped from memory.
+
+        A record read back from the database is a detached copy: it is
+        terminal, and every path that changes a terminal task replaces the
+        record rather than mutating it.
+        '''
+        rec = self.tasks.get(task_id)
+        if rec is None and self.store is not None \
+                and self.store.mode == PERSIST_FULL:
+            rec = self.store.load_task(task_id)
+        return rec
+
+    def persist(self) -> int:
+        '''Write what changed since the last persist, in one transaction.
+
+        The config (and owning sid) row is written when it changed, each
+        pilot row when it differs from the one last written, and each task
+        whose record was assigned to since (its ``_dirty`` flag).  Then
+        finished tasks beyond ``config.task_history`` are dropped from
+        memory.  Returns the number of rows written.
+        '''
+        written = 0
+        if self.store is not None:
+            mode = self.store.mode
+            meta = {'owning_sid': self.owning_sid,
+                    'config'    : self.config.to_dict()}
+            meta = {k: v for k, v in meta.items()
+                    if self._saved_meta.get(k) != v}
+            pilots = []
+            rows   = {}
+            for pid, p in self.pilots.items():
+                row = pilot_row(p, mode)
+                if self._saved_pilots.get(pid) != row:
+                    pilots.append(p)
+                    rows[pid] = row
+            tasks = [t for t in self.tasks.values() if t._dirty] \
+                    if mode == PERSIST_FULL else []
+            written = self.store.write(meta=meta, pilots=pilots, tasks=tasks)
+            self._saved_meta.update(meta)
+            self._saved_pilots.update(rows)
+            for t in tasks:
+                t._dirty = False
+        self._evict_finished()
+        return written
+
+    def _evict_finished(self) -> None:
+        '''Drop the oldest finished tasks beyond ``config.task_history``.
+
+        Runs after a persist, so (in ``full`` mode) every dropped record is
+        already on disk, and after the task's terminal notification has been
+        built, so its result is delivered.  A tenth of the cap as slack
+        keeps the sort off the per-event path.
+        '''
+        cap      = self.config.task_history
+        finished = [t for t in self.tasks.values() if t.is_terminal()]
+        if len(finished) <= cap + cap // 10:
+            return
+        finished.sort(key=lambda t: t.finished_at or 0.0)
+        for t in finished[:len(finished) - cap]:
+            del self.tasks[t.task_id]
 
     def close(self) -> None:
         '''Release per-pool resources: drop the whole input spool.'''
+        if self.store is not None:
+            self.store.close()
         try:
             shutil.rmtree(self.state_dir / 'inputs')
         except FileNotFoundError:
@@ -1253,7 +1346,7 @@ class PluginTaskDispatcher(Plugin):
         is a no-op when the dispatcher already replayed them.
 
         *state_dir* is passed by replay so the pool attaches to the exact
-        directory its ``state.json`` was read from.
+        directory its state was read from.
         '''
         if cfg.endpoint_name is None and not cfg.multi_member:
             # Only a legacy pool auto-picks: a class pool's endpoint_name
@@ -1295,9 +1388,10 @@ class PluginTaskDispatcher(Plugin):
     def _replay_state(self) -> None:
         '''Rebuild pools for ALL sessions from the sid-scoped durable store.
 
-        Scan ``<state_root>/<sid>/<pool>__<endpoint>/state.json``, reload each
-        pool's config, and re-materialise its :class:`PoolState` (which loads
-        the pilot/task maps).  Owner reconnection then reconciles naturally; a
+        Scan ``<state_root>/<sid>/<pool>__<endpoint>/state.db`` (or a legacy
+        ``state.json``, imported on load), reload each pool's config, and
+        re-materialise its :class:`PoolState` (which loads the pilots and
+        live tasks).  Owner reconnection then reconciles naturally; a
         pool whose owner never returns stays dormant (housekeeping ticks only
         pools of live sessions).
         '''
@@ -1308,11 +1402,11 @@ class PluginTaskDispatcher(Plugin):
                 continue
             sid = sid_dir.name
             for pool_dir in sorted(sid_dir.iterdir()):
-                cfg_path = pool_dir / 'state.json'
-                if not (pool_dir.is_dir() and cfg_path.is_file()):
+                cfg_path = pool_dir
+                if not pool_dir.is_dir():
                     continue
-                payload = read_json(cfg_path, default=None)
-                if not isinstance(payload, dict) or 'config' not in payload:
+                payload = PoolStore.read_header(pool_dir)
+                if payload is None:
                     continue
                 try:
                     cfg = self._pool_config_from_dict(payload['config'])
@@ -2073,7 +2167,7 @@ class PluginTaskDispatcher(Plugin):
         #   DONE            → return cached (crash-recovery)
         #   RUNNING/QUEUED  → attach to existing wait (wrapper reconnect)
         #   FAILED/CANCELED → overwrite, re-execute (retry)
-        existing = pool_state.tasks.get(task_id)
+        existing = pool_state.get_task(task_id)
         if existing is not None:
             if existing.state == TASK_DONE:
                 log.info('[%s] task %s DONE cached; returning without '
@@ -2247,15 +2341,12 @@ class PluginTaskDispatcher(Plugin):
                     status_code=400,
                     detail='inputs_b64 is only supported for pool-mode '
                            'exec tasks')
-            if ps.config.multi_member and not td.get('cwd'):
-                # The dispatcher assigns a cwd at dispatch for exec-style
-                # tasks only: a rhapsody task dict is forwarded verbatim
-                # and never rewritten.
-                raise HTTPException(
-                    status_code=400,
-                    detail="rhapsody-dialect tasks must carry an explicit "
-                           "'cwd'; the dispatcher assigns one only for "
-                           "exec-style tasks")
+            # No cwd check, in a class pool either: the dict is forwarded
+            # verbatim, and a cwd is a backend-specific rhapsody setting
+            # (``task_backend_specific_kwargs`` / ``process_template``) that
+            # a function task does not use.  A task without one runs where
+            # the pilot's rhapsody session runs it -- what it already does
+            # in a single-member pool.
             grouped.setdefault(pool_name, []).append((td, req))
 
         now  = time.time()
@@ -2270,7 +2361,7 @@ class PluginTaskDispatcher(Plugin):
 
                 # same resubmit semantics as exec-mode submit: DONE is
                 # cached, live attaches, FAILED/CANCELED re-executes
-                existing = pool_state.tasks.get(uid)
+                existing = pool_state.get_task(uid)
                 if existing is not None and existing.state in (
                         TASK_DONE, TASK_RUNNING, TASK_QUEUED):
                     acks.append({'uid': uid, 'state': existing.state})
@@ -2330,7 +2421,7 @@ class PluginTaskDispatcher(Plugin):
                     'result': info}
 
         for ps in self._pool_states.get(sid, {}).values():
-            rec = ps.tasks.get(task_id)
+            rec = ps.get_task(task_id)
             if rec is not None:
                 return self._task_dict(rec)
         raise HTTPException(status_code=404,
@@ -2361,7 +2452,7 @@ class PluginTaskDispatcher(Plugin):
                     'result': info}
 
         for ps in self._pool_states.get(sid, {}).values():
-            rec = ps.tasks.get(task_id)
+            rec = ps.get_task(task_id)
             if rec is not None:
                 return await self._cancel_task(ps, rec)
         raise HTTPException(status_code=404,
@@ -2530,7 +2621,7 @@ class PluginTaskDispatcher(Plugin):
         # conditional on a record existing: this route has always staged
         # into the pool scratch for *any* id, before any submit, and that
         # is relied upon.
-        rec = pool_state.tasks.get(task_id)
+        rec = pool_state.get_task(task_id)
         self._check_broker_local(pool_state, rec)
 
         # An empty ``cwd`` means the record cannot say where the task will
@@ -2569,7 +2660,7 @@ class PluginTaskDispatcher(Plugin):
         self._check_filename(filename)
 
         for ps in self._pool_states.get(sid, {}).values():
-            rec = ps.tasks.get(task_id)
+            rec = ps.get_task(task_id)
             if rec is None:
                 continue
             self._check_broker_local(ps, rec)
@@ -3338,6 +3429,7 @@ class PluginTaskDispatcher(Plugin):
         stg = None
         if not shared:
             stg = await self._get_staging_client(pilot.child_endpoint_name)
+            tasks = [t for t in tasks if self._bound_to(t, pilot)]
             if stg is None:
                 for task in tasks:
                     self._mark_task_failed(
@@ -3348,6 +3440,8 @@ class PluginTaskDispatcher(Plugin):
 
         ok: list[TaskRecord] = []
         for task in tasks:
+            if not self._bound_to(task, pilot):
+                continue        # re-queued by a pilot loss during a put
             spool = pool_state.spool_dir(task.task_id)
             try:
                 if shared:
@@ -3372,6 +3466,8 @@ class PluginTaskDispatcher(Plugin):
             except Exception as e:
                 log.warning('[%s] input placement failed for task %s: %s',
                             self.instance_name, task.task_id, e)
+                if not self._bound_to(task, pilot):
+                    continue            # re-queued meanwhile: not ours
                 self._mark_task_failed(
                     pool_state, task,
                     f'could not place inputs on the pilot: {e}')
@@ -3380,10 +3476,30 @@ class PluginTaskDispatcher(Plugin):
 
         return ok
 
+    @staticmethod
+    def _bound_to(task: TaskRecord, pilot: PilotRecord) -> bool:
+        '''Whether *task* is still a live attempt on *pilot*.
+
+        A dispatch to a pilot awaits (client, input placement, the submit
+        call itself), and the pilot can be lost meanwhile: ``_finalize_pilot``
+        then re-queues the task, and the next drain may bind it to another
+        pilot -- under the **same** rhapsody uid.  A late outcome of the old
+        attempt (an error, a stale event) must then neither fail the task nor
+        touch the uid mapping, which by now is the new attempt's.  A pilot
+        never leaves a terminal state, so the pilot id identifies the attempt.
+        '''
+        return task.pilot_id == pilot.pid and \
+            task.state not in TASK_TERMINAL_STATES
+
     async def _do_rhapsody_submit(self, pool_state: PoolState,
                                   tasks: list[TaskRecord],
                                   pilot: PilotRecord) -> None:
-        '''Post claimed tasks to the pilot's rhapsody session, one call.'''
+        '''Post claimed tasks to the pilot's rhapsody session, one call.
+
+        Every outcome is applied only to the tasks still bound to *pilot*
+        (``_bound_to``): one re-queued by a pilot loss during an await
+        belongs to its new placement.
+        '''
         if not pilot.child_endpoint_name:
             for task in tasks:
                 self._mark_task_failed(pool_state, task,
@@ -3392,6 +3508,7 @@ class PluginTaskDispatcher(Plugin):
 
         rh = await self._get_rhapsody_client(
             pilot.child_endpoint_name, pilot.rhapsody_backend)
+        tasks = [t for t in tasks if self._bound_to(t, pilot)]
         if rh is None:
             for task in tasks:
                 self._mark_task_failed(pool_state, task,
@@ -3401,6 +3518,7 @@ class PluginTaskDispatcher(Plugin):
         # Place spooled inputs BEFORE the submit: a task that runs without
         # its inputs is worse than a task that fails with a reason.
         tasks = await self._place_inputs(pool_state, tasks, pilot)
+        tasks = [t for t in tasks if self._bound_to(t, pilot)]
         if not tasks:
             return
 
@@ -3465,12 +3583,16 @@ class PluginTaskDispatcher(Plugin):
             log.exception('[%s] rhapsody submit failed for %d task(s): %s',
                           self.instance_name, len(tasks), e)
             for task, fwd in fwds:
+                # A task the pilot already finished keeps that outcome; one
+                # re-queued by this pilot's loss while the call hung is no
+                # longer this attempt's -- its uid mapping, if any, is the
+                # new pilot's.
+                if not self._bound_to(task, pilot):
+                    continue
                 self._uid_to_task.pop(fwd['uid'], None)
-                # a task the pilot already finished keeps that outcome
-                if task.state not in TASK_TERMINAL_STATES:
-                    task.rhapsody_uid = None
-                    self._mark_task_failed(pool_state, task,
-                                           f'rhapsody submit error: {e}')
+                task.rhapsody_uid = None
+                self._mark_task_failed(pool_state, task,
+                                       f'rhapsody submit error: {e}')
 
     def _on_event(self, event: dict) -> None:
         '''Broker raw-tap callback: a child rhapsody reported a transition.
@@ -3493,10 +3615,11 @@ class PluginTaskDispatcher(Plugin):
         elif topic == 'task_status_batch': items = data.get('tasks') or []
         else                             : return
 
+        src = event.get('src')
         for item in items:
-            self._on_task_status(item)
+            self._on_task_status(item, src)
 
-    def _on_task_status(self, data: dict) -> None:
+    def _on_task_status(self, data: dict, src: str | None = None) -> None:
         '''One rhapsody task-status payload from the tap.'''
         uid   = data.get('uid')
         state = str(data.get('state', '')).upper()
@@ -3509,11 +3632,19 @@ class PluginTaskDispatcher(Plugin):
             'FAILED'   : TASK_FAILED,
             'CANCELED' : TASK_CANCELED,
         }[state]
-        self._handle_task_terminal(uid, target, data)
+        self._handle_task_terminal(uid, target, data, src)
 
     def _handle_task_terminal(self, uid: str, target_state: str,
-                              data: dict) -> None:
-        '''Host-loop handler for a child rhapsody task completion.'''
+                              data: dict, src: str | None = None) -> None:
+        '''Host-loop handler for a child rhapsody task completion.
+
+        *src* is the endpoint that emitted the event (the broker stamps it).
+        A pool task re-queued after a pilot loss and re-dispatched keeps its
+        rhapsody uid, so a late terminal event from the **old** pilot (a
+        cancel, a failure on the way down) would otherwise end the live
+        attempt on the new one: an event whose *src* is not the task's
+        current pilot's endpoint is dropped, and the mapping is kept.
+        '''
         # Endpoint-mode tasks: forget the mapping and re-emit the terminal
         # status under the dispatcher's plugin name so consumers filtering on
         # plugin='task_dispatcher' still see the event.
@@ -3529,14 +3660,21 @@ class PluginTaskDispatcher(Plugin):
             })
             return
 
-        mapping = self._uid_to_task.pop(uid, None)
+        mapping = self._uid_to_task.get(uid)
         if not mapping:
             return
         sid, pool_name, task_id = mapping
         pool_state = self._find_pool(sid, pool_name)
-        if not pool_state:
-            return
-        task = pool_state.tasks.get(task_id)
+        task = pool_state.tasks.get(task_id) if pool_state else None
+        if task is not None and src:
+            bound = pool_state.pilots.get(task.pilot_id or '')
+            if bound is not None and bound.child_endpoint_name and \
+                    bound.child_endpoint_name != src:
+                log.info('[%s] dropping stale %s for %s from %s (task is '
+                         'on %s)', self.instance_name, target_state, uid,
+                         src, bound.child_endpoint_name)
+                return
+        self._uid_to_task.pop(uid, None)
         if task is None or task.state in TASK_TERMINAL_STATES:
             return
 
@@ -3558,11 +3696,11 @@ class PluginTaskDispatcher(Plugin):
     #
     # Same trade as plugin_rhapsody's NOTIFY window: up to `_notify_window`
     # seconds of latency buys one WS frame per batch instead of one per
-    # task, and one `state.json` fsync per dirty pool per flush instead of
-    # one per completion -- the dominant latency cost of pool mode.  A
-    # zero window (latency-sensitive broker) flushes on the next loop
-    # iteration, so the completions of one loop pass share a frame; its
-    # ledger persists stay inline.
+    # task, and one `state.db` commit (one fsync) per dirty pool per flush
+    # instead of one per completion -- the dominant latency cost of pool
+    # mode.  A zero window (latency-sensitive broker) flushes on the next
+    # loop iteration, so the completions of one loop pass share a frame;
+    # its ledger persists stay inline.
 
     def _notify_task(self, pool_state: PoolState, task: TaskRecord,
                      child_data: dict | None = None) -> None:
@@ -3721,10 +3859,11 @@ class PluginTaskDispatcher(Plugin):
             self._notify_task(pool_state, task)
             return self._task_dict(task)
 
-        # RUNNING — best-effort cancel on the pilot
+        # RUNNING — end the record first, then best-effort cancel on the
+        # pilot: the cancel yields the loop, and a pilot loss meanwhile
+        # would re-queue a still-RUNNING task and re-dispatch it elsewhere.
         pilot = pool_state.pilots.get(task.pilot_id or '')
-        if pilot and task.rhapsody_uid:
-            await self._cancel_rhapsody_tasks(pilot, [task.rhapsody_uid])
+        uid   = task.rhapsody_uid
         task.state       = TASK_CANCELED
         task.finished_at = time.time()
         pool_state.drop_spool(task.task_id)
@@ -3732,6 +3871,8 @@ class PluginTaskDispatcher(Plugin):
             pilot.in_flight = max(0, pilot.in_flight - 1)
         self._mark_dirty(pool_state)
         self._notify_task(pool_state, task)
+        if pilot and uid:
+            await self._cancel_rhapsody_tasks(pilot, [uid])
         return self._task_dict(task)
 
     # -- helpers -------------------------------------------------------

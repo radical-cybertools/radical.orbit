@@ -297,6 +297,37 @@ session already owns.  Note the parser rejects an empty `pools` list, so a
 re-registration must carry the **full** list of the session's pools.
 Re-declaring a pool does **not** merge members; use the member routes.
 
+### Pool persistence: `persist` and `task_history`
+
+Each pool keeps its state in one SQLite database,
+`<state_root>/<sid>/<pool>__<endpoint>/state.db` (WAL mode,
+`synchronous=FULL`: an acknowledged submit is on disk before the response,
+at the cost of one fsync per commit).  Every change is a row-level update;
+the database is never rewritten whole, so the cost of a submit or a
+completion does not grow with the pool's history.  Two pool-level fields,
+valid in both declaration shapes, control it:
+
+```json
+{"name": "twin", "persist": "pilots", "task_history": 1000, "...": "..."}
+```
+
+| `persist` | Written | After a broker restart |
+|----|----|----|
+| `full` (default) | config, pilots, every task | pilots and live (`QUEUED`/`RUNNING`) tasks are recovered; a finished task's status stays queryable |
+| `pilots` | config, pilots | pilots (batch jobs holding allocation) are recovered; tasks are not, so a client resubmits unfinished ones |
+| `none` | nothing | the pool is forgotten, its pilots included |
+
+`task_history` (default `1000`, `>= 0`) is how many finished tasks the
+dispatcher keeps in memory per pool; older ones are dropped once their
+result has been delivered.  In `full` mode `GET task/{sid}/{task_id}` (and a
+resubmit of a `DONE` task) still answers for a dropped task, from the
+database; in the other modes such a task is unknown (`404`).  The verbose
+pool summary's `recent_tasks` lists in-memory tasks only.
+
+A `state.json` left by an older broker is imported into `state.db` once,
+on the first start that finds no database, and kept as
+`state.json.migrated`.
+
 ### Pools are capability classes
 
 A pool is a capability class, not a site.  A **legacy** declaration names
@@ -456,10 +487,10 @@ rewritten.
 
 - An explicit `cwd` is a `400 explicit cwd is not valid for a pool with
   non-shared members` as soon as any member declares `shared_fs: false`.
-- Rhapsody-dialect tasks are excluded: their `cwd` rides inside the opaque
-  task dict, which is forwarded verbatim and never rewritten, so a class
-  pool answers `400 rhapsody-dialect tasks must carry an explicit 'cwd';
-  the dispatcher assigns one only for exec-style tasks`.
+- Rhapsody-dialect tasks are excluded: their task dict is forwarded
+  verbatim and never rewritten, so the dispatcher assigns no cwd.  A dialect
+  task without one (a function task never carries one) is accepted and runs
+  where the pilot's rhapsody session runs it, as in a single-member pool.
 
 ### `inputs_b64`: task inputs that travel with the submit
 

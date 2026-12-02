@@ -23,7 +23,7 @@ from fastapi import FastAPI
 from radical.orbit.plugin_task_dispatcher import PluginTaskDispatcher
 from radical.orbit.task_dispatcher_config import PoolConfig, PilotSize
 from radical.orbit.task_dispatcher_state import (
-    PilotRecord, TaskRecord,
+    PilotRecord, TaskRecord, PoolStore,
     PILOT_ACTIVE, PILOT_DONE, PILOT_FAILED,
     TASK_QUEUED, TASK_RUNNING, TASK_DONE,
 )
@@ -330,7 +330,7 @@ class TestLegacyReplayUnchanged:
         plugin = _make_plugin(tmp_path)
         ps = _pool(plugin)
         ps.persist()
-        first = json.loads((ps.state_dir / 'state.json').read_text())
+        first = PoolStore.read_header(ps.state_dir)
         assert first['config']['multi_member'] is False
 
         plugin2 = _make_plugin(tmp_path, with_pool=False)
@@ -338,8 +338,7 @@ class TestLegacyReplayUnchanged:
         assert ps2.config.multi_member is False
         assert list(ps2.config.members) == ['']
         ps2.persist()
-        assert json.loads(
-            (ps2.state_dir / 'state.json').read_text())['config'] == \
+        assert PoolStore.read_header(ps2.state_dir)['config'] == \
             first['config']
 
     def test_pre_121_state_file_replays_with_its_live_pilot(self, tmp_path):
