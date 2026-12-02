@@ -122,7 +122,7 @@ from . import _prof as rprof
 
 
 BACKEND_KWARGS_ENV = 'RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS'
-DEFAULT_BACKENDS   = ('dragon_v3',)    # a session's backends when none named
+DEFAULT_BACKENDS   = ('dragon_native',)    # a session's backends when none named
 
 
 def _check_backend_kwargs(value, what: str) -> dict[str, dict]:
@@ -316,7 +316,7 @@ class RhapsodySession(PluginSession):
         Args:
             sid (str):  Unique session identifier.
             backend_names (list[str] | None):
-                Backends to configure.  Defaults to ``['dragon_v3']``.
+                Backends to configure.  Defaults to ``['dragon_native']``.
             backend_kwargs (dict[str, dict] | None):
                 Constructor keyword arguments per backend name, passed to
                 ``rhapsody.get_backend`` (e.g. ``{'dragon_v3':
@@ -1721,7 +1721,7 @@ class RhapsodyClient(PluginClient):
 
         Args:
             backends: List of backend names (e.g. ``['dragon_v3']``).
-                      Defaults to ``['dragon_v3']`` on the server side.
+                      Defaults to ``['dragon_native']`` on the server side.
             init_timeout: Seconds to wait for session init (default 120).
             sid:      Reconnect to (or create) this session id; any client
                       holding a sid can reconnect to it.
@@ -2331,7 +2331,7 @@ class PluginRhapsody(Plugin):
                 {"name": "args", "type": "text", "label": "Arguments (space-separated)",
                  "default": "hello from rhapsody", "css_class": "rh-args"},
                 {"name": "backends", "type": "select", "label": "Backend",
-                 "options": ["dragon_v3", "concurrent"],
+                 "options": ["dragon_native", "dragon_v3", "concurrent"],
                  "css_class": "rh-backends"},
                 {"name": "timeout", "type": "number", "label": "Timeout (s)",
                  "default": "", "css_class": "rh-timeout"},
@@ -2492,7 +2492,7 @@ class PluginRhapsody(Plugin):
         ``$RADICAL_ORBIT_RHAPSODY_BACKEND`` so the endpoint operator can pick
         the right backend at service launch (e.g. ``concurrent`` on a laptop
         without Dragon).  Returns ``None`` when neither is set so the session
-        falls back to its own default (``dragon_v3``).
+        falls back to its own default (``dragon_native``).
         """
         if backends:
             return backends

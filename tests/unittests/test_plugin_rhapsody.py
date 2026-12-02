@@ -235,6 +235,11 @@ def test_register_session_backends_must_be_list():
 
 
 _WPN = {"dragon_v3": {"batch_kwargs": {"workers_per_node": 8}}}
+_NATIVE = {"dragon_native": {"workers_per_node": 8}}
+
+
+def test_default_backend_is_dragon_native():
+    assert RhapsodySession('sess.dflt').backend_names == ['dragon_native']
 
 
 def test_register_session_backend_kwargs_reach_session(monkeypatch):
@@ -254,9 +259,9 @@ def test_register_session_backend_kwargs_default_backend(monkeypatch):
     monkeypatch.delenv('RADICAL_ORBIT_RHAPSODY_BACKEND_KWARGS', raising=False)
     _, plugin, client = _make_plugin()
     resp = client.post(f"{plugin.namespace}/register_session",
-                       json={"backend_kwargs": _WPN})
+                       json={"backend_kwargs": _NATIVE})
     assert resp.status_code == 200
-    assert plugin._sessions[resp.json()['sid']].backend_kwargs == _WPN
+    assert plugin._sessions[resp.json()['sid']].backend_kwargs == _NATIVE
 
 
 def test_register_session_backend_kwargs_env_default(monkeypatch):
@@ -273,7 +278,8 @@ def test_register_session_backend_kwargs_env_default(monkeypatch):
         {"batch_kwargs": {"workers_per_node": 4}}
 
     resp = client.post(f"{plugin.namespace}/register_session",
-                       json={"backend_kwargs": _WPN})
+                       json={"backends": ["dragon_v3"],
+                             "backend_kwargs": _WPN})
     sess = plugin._sessions[resp.json()['sid']]
     assert sess.backend_kwargs == {**_WPN, "concurrent": {"max_workers": 2}}
 

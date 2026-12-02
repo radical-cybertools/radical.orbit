@@ -32,6 +32,7 @@ export function template() {
       <div class="form-group"><label>Backend</label>
         <select class="rh-backends">
           <option value="concurrent">concurrent</option>
+          <option value="dragon_native">dragon_native</option>
           <option value="dragon_v3">dragon_v3</option>
         </select>
       </div>
