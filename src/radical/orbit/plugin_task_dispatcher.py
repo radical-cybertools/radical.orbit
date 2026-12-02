@@ -3338,6 +3338,7 @@ class PluginTaskDispatcher(Plugin):
         stg = None
         if not shared:
             stg = await self._get_staging_client(pilot.child_endpoint_name)
+            tasks = [t for t in tasks if self._bound_to(t, pilot)]
             if stg is None:
                 for task in tasks:
                     self._mark_task_failed(
@@ -3348,6 +3349,8 @@ class PluginTaskDispatcher(Plugin):
 
         ok: list[TaskRecord] = []
         for task in tasks:
+            if not self._bound_to(task, pilot):
+                continue        # re-queued by a pilot loss during a put
             spool = pool_state.spool_dir(task.task_id)
             try:
                 if shared:
@@ -3372,6 +3375,8 @@ class PluginTaskDispatcher(Plugin):
             except Exception as e:
                 log.warning('[%s] input placement failed for task %s: %s',
                             self.instance_name, task.task_id, e)
+                if not self._bound_to(task, pilot):
+                    continue            # re-queued meanwhile: not ours
                 self._mark_task_failed(
                     pool_state, task,
                     f'could not place inputs on the pilot: {e}')
@@ -3380,10 +3385,30 @@ class PluginTaskDispatcher(Plugin):
 
         return ok
 
+    @staticmethod
+    def _bound_to(task: TaskRecord, pilot: PilotRecord) -> bool:
+        '''Whether *task* is still a live attempt on *pilot*.
+
+        A dispatch to a pilot awaits (client, input placement, the submit
+        call itself), and the pilot can be lost meanwhile: ``_finalize_pilot``
+        then re-queues the task, and the next drain may bind it to another
+        pilot -- under the **same** rhapsody uid.  A late outcome of the old
+        attempt (an error, a stale event) must then neither fail the task nor
+        touch the uid mapping, which by now is the new attempt's.  A pilot
+        never leaves a terminal state, so the pilot id identifies the attempt.
+        '''
+        return task.pilot_id == pilot.pid and \
+            task.state not in TASK_TERMINAL_STATES
+
     async def _do_rhapsody_submit(self, pool_state: PoolState,
                                   tasks: list[TaskRecord],
                                   pilot: PilotRecord) -> None:
-        '''Post claimed tasks to the pilot's rhapsody session, one call.'''
+        '''Post claimed tasks to the pilot's rhapsody session, one call.
+
+        Every outcome is applied only to the tasks still bound to *pilot*
+        (``_bound_to``): one re-queued by a pilot loss during an await
+        belongs to its new placement.
+        '''
         if not pilot.child_endpoint_name:
             for task in tasks:
                 self._mark_task_failed(pool_state, task,
@@ -3392,6 +3417,7 @@ class PluginTaskDispatcher(Plugin):
 
         rh = await self._get_rhapsody_client(
             pilot.child_endpoint_name, pilot.rhapsody_backend)
+        tasks = [t for t in tasks if self._bound_to(t, pilot)]
         if rh is None:
             for task in tasks:
                 self._mark_task_failed(pool_state, task,
@@ -3401,6 +3427,7 @@ class PluginTaskDispatcher(Plugin):
         # Place spooled inputs BEFORE the submit: a task that runs without
         # its inputs is worse than a task that fails with a reason.
         tasks = await self._place_inputs(pool_state, tasks, pilot)
+        tasks = [t for t in tasks if self._bound_to(t, pilot)]
         if not tasks:
             return
 
@@ -3465,12 +3492,16 @@ class PluginTaskDispatcher(Plugin):
             log.exception('[%s] rhapsody submit failed for %d task(s): %s',
                           self.instance_name, len(tasks), e)
             for task, fwd in fwds:
+                # A task the pilot already finished keeps that outcome; one
+                # re-queued by this pilot's loss while the call hung is no
+                # longer this attempt's -- its uid mapping, if any, is the
+                # new pilot's.
+                if not self._bound_to(task, pilot):
+                    continue
                 self._uid_to_task.pop(fwd['uid'], None)
-                # a task the pilot already finished keeps that outcome
-                if task.state not in TASK_TERMINAL_STATES:
-                    task.rhapsody_uid = None
-                    self._mark_task_failed(pool_state, task,
-                                           f'rhapsody submit error: {e}')
+                task.rhapsody_uid = None
+                self._mark_task_failed(pool_state, task,
+                                       f'rhapsody submit error: {e}')
 
     def _on_event(self, event: dict) -> None:
         '''Broker raw-tap callback: a child rhapsody reported a transition.
@@ -3493,10 +3524,11 @@ class PluginTaskDispatcher(Plugin):
         elif topic == 'task_status_batch': items = data.get('tasks') or []
         else                             : return
 
+        src = event.get('src')
         for item in items:
-            self._on_task_status(item)
+            self._on_task_status(item, src)
 
-    def _on_task_status(self, data: dict) -> None:
+    def _on_task_status(self, data: dict, src: str | None = None) -> None:
         '''One rhapsody task-status payload from the tap.'''
         uid   = data.get('uid')
         state = str(data.get('state', '')).upper()
@@ -3509,11 +3541,19 @@ class PluginTaskDispatcher(Plugin):
             'FAILED'   : TASK_FAILED,
             'CANCELED' : TASK_CANCELED,
         }[state]
-        self._handle_task_terminal(uid, target, data)
+        self._handle_task_terminal(uid, target, data, src)
 
     def _handle_task_terminal(self, uid: str, target_state: str,
-                              data: dict) -> None:
-        '''Host-loop handler for a child rhapsody task completion.'''
+                              data: dict, src: str | None = None) -> None:
+        '''Host-loop handler for a child rhapsody task completion.
+
+        *src* is the endpoint that emitted the event (the broker stamps it).
+        A pool task re-queued after a pilot loss and re-dispatched keeps its
+        rhapsody uid, so a late terminal event from the **old** pilot (a
+        cancel, a failure on the way down) would otherwise end the live
+        attempt on the new one: an event whose *src* is not the task's
+        current pilot's endpoint is dropped, and the mapping is kept.
+        '''
         # Endpoint-mode tasks: forget the mapping and re-emit the terminal
         # status under the dispatcher's plugin name so consumers filtering on
         # plugin='task_dispatcher' still see the event.
@@ -3529,14 +3569,21 @@ class PluginTaskDispatcher(Plugin):
             })
             return
 
-        mapping = self._uid_to_task.pop(uid, None)
+        mapping = self._uid_to_task.get(uid)
         if not mapping:
             return
         sid, pool_name, task_id = mapping
         pool_state = self._find_pool(sid, pool_name)
-        if not pool_state:
-            return
-        task = pool_state.tasks.get(task_id)
+        task = pool_state.tasks.get(task_id) if pool_state else None
+        if task is not None and src:
+            bound = pool_state.pilots.get(task.pilot_id or '')
+            if bound is not None and bound.child_endpoint_name and \
+                    bound.child_endpoint_name != src:
+                log.info('[%s] dropping stale %s for %s from %s (task is '
+                         'on %s)', self.instance_name, target_state, uid,
+                         src, bound.child_endpoint_name)
+                return
+        self._uid_to_task.pop(uid, None)
         if task is None or task.state in TASK_TERMINAL_STATES:
             return
 
@@ -3721,10 +3768,11 @@ class PluginTaskDispatcher(Plugin):
             self._notify_task(pool_state, task)
             return self._task_dict(task)
 
-        # RUNNING — best-effort cancel on the pilot
+        # RUNNING — end the record first, then best-effort cancel on the
+        # pilot: the cancel yields the loop, and a pilot loss meanwhile
+        # would re-queue a still-RUNNING task and re-dispatch it elsewhere.
         pilot = pool_state.pilots.get(task.pilot_id or '')
-        if pilot and task.rhapsody_uid:
-            await self._cancel_rhapsody_tasks(pilot, [task.rhapsody_uid])
+        uid   = task.rhapsody_uid
         task.state       = TASK_CANCELED
         task.finished_at = time.time()
         pool_state.drop_spool(task.task_id)
@@ -3732,6 +3780,8 @@ class PluginTaskDispatcher(Plugin):
             pilot.in_flight = max(0, pilot.in_flight - 1)
         self._mark_dirty(pool_state)
         self._notify_task(pool_state, task)
+        if pilot and uid:
+            await self._cancel_rhapsody_tasks(pilot, [uid])
         return self._task_dict(task)
 
     # -- helpers -------------------------------------------------------
