@@ -35,7 +35,7 @@ import os
 import tempfile
 import time
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -271,8 +271,11 @@ def write_json_atomic(path: str | Path, payload: Any) -> None:
     fd, tmp = tempfile.mkstemp(prefix='.state.', suffix='.tmp',
                                dir=str(path.parent))
     try:
+        # one-shot ``dumps``: ``json.dump`` streams through the pure-Python
+        # encoder, about 3x slower on a large ledger
+        data = json.dumps(payload, default=str)
         with os.fdopen(fd, 'w') as f:
-            json.dump(payload, f, default=str)
+            f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -317,8 +320,15 @@ def records_from(data: dict | None, record_cls: type) -> dict[str, Any]:
 
 
 def records_to(records: dict[str, Any]) -> dict[str, dict]:
-    '''Serialise a ``{id: record}`` map to plain dicts for persistence.'''
-    return {rec_id: asdict(rec) for rec_id, rec in records.items()}
+    '''Serialise a ``{id: record}`` map to plain dicts for persistence.
+
+    Shallow on purpose: the records hold no nested dataclasses, and the
+    dicts only live until the JSON encoder has read them, so the recursive
+    deep copy ``asdict`` makes of every list and dict (a task's
+    ``task_dict`` above all) is pure cost on every ledger rewrite.
+    '''
+    return {rec_id: {f.name: getattr(rec, f.name) for f in dataclasses.fields(rec)}
+            for rec_id, rec in records.items()}
 
 
 # ---------------------------------------------------------------------------
