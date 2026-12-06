@@ -3081,10 +3081,10 @@ class PluginTaskDispatcher(Plugin):
                                         env, member)
 
         try:
-            from .batch_system import detect_batch_system
-            executor = detect_batch_system().psij_executor
-            result   = await asyncio.to_thread(
-                psij_c.submit_tunneled, job_spec, executor, 'none')
+            # the psij endpoint picks the executor of its own batch system:
+            # this dispatcher may run on a broker outside the facility
+            result = await asyncio.to_thread(
+                psij_c.submit_tunneled, job_spec, 'auto', 'none')
         except Exception as e:
             log.exception('[%s] psij submit_tunneled failed for %s: %s',
                           self.instance_name, record.pid, e)
