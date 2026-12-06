@@ -266,6 +266,13 @@ class PSIJSession(PluginSession):
         '''
         try:
 
+            # ``auto``: the batch system of the host this session runs on --
+            # the submitting endpoint knows its scheduler, its caller (e.g.
+            # a task dispatcher on a broker outside the facility) may not
+            backend = batch_system.detect_batch_system()
+            if executor_name == 'auto':
+                executor_name = backend.psij_executor
+
             spec = psij.JobSpec()
             executable = job_spec_dict.get('executable')
             arguments  = job_spec_dict.get('arguments')
@@ -301,7 +308,6 @@ class PSIJSession(PluginSession):
             # filesystems= on every submission, which the UI / Python API
             # users are not expected to know.  Only applied when the
             # chosen executor matches the detected backend.
-            backend = batch_system.detect_batch_system()
             defaults = (backend.default_custom_attributes()
                         if backend.psij_executor == executor_name else {})
             caller_ca = dict(job_spec_dict.get('custom_attributes') or {})
