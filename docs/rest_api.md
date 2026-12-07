@@ -442,8 +442,8 @@ effective transport frame cap as JSON (512 KiB by default; `fleet/{sid}`
 shares that across the session's pools, what one leaves unused going to
 the others); a task whose
 summary does not fit (a huge `cmd`, say) is left out and
-`recent_tasks_truncated` is `true`.  This keeps the reply well inside the
-transport frame cap.  `GET task/{sid}/{task_id}` returns the full record.
+`recent_tasks_truncated` is `true`.  This bounds the task list only:
+`pilots`, `pilot_history` and `members` are not budgeted (see above).  `GET task/{sid}/{task_id}` returns the full record.
 
 ### `submit/{sid}` body
 
