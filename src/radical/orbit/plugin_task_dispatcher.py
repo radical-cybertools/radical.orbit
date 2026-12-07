@@ -183,6 +183,13 @@ _MAX_INPUTS_BYTES = 8 * 1024 * 1024      # per submit
 # and no mkdir, and one zero-byte put is cheaper than a new route.
 _CWD_MARKER = '.orbit-cwd'
 
+# The verbose pool view (``pool/{sid}/{name}``, ``fleet/{sid}``) lists the
+# newest ``_RECENT_TASKS`` tasks in their summary form
+# (:meth:`PluginTaskDispatcher._task_summary`), whose ``error`` is cut to
+# ``TASK_ERROR_VIEW_MAX`` characters, so the reply stays well inside a frame.
+_RECENT_TASKS       = 50
+TASK_ERROR_VIEW_MAX = 1024
+
 
 def child_endpoint_name(pool: str, member_id: str | None, pid: str) -> str:
     '''Return the participant name a pilot's child endpoint registers under.
@@ -4408,6 +4415,23 @@ class PluginTaskDispatcher(Plugin):
         '''Return the plain-dict view of a task record.'''
         return asdict(task)
 
+    def _task_summary(self, task: TaskRecord) -> dict:
+        '''Return the bounded view of a task record for pool summaries.
+
+        The verbose pool view lists up to ``_RECENT_TASKS`` tasks, and a
+        full record is unbounded: a rhapsody-dialect ``task_dict`` carries
+        the submitted task (a cloudpickled function can be 100s of KB) and
+        ``error`` whatever the executor reported.  Fifty such records
+        outgrew the transport frame cap.  So the summary drops
+        ``task_dict`` and cuts ``error`` to ``TASK_ERROR_VIEW_MAX``
+        characters; ``task/{sid}/{task_id}`` still answers the full record.
+        '''
+        view = asdict(replace(task, task_dict=None))
+        del view['task_dict']
+        if view['error'] and len(view['error']) > TASK_ERROR_VIEW_MAX:
+            view['error'] = view['error'][:TASK_ERROR_VIEW_MAX]
+        return view
+
     def _pilot_dict(self, pilot: PilotRecord) -> dict:
         '''Return the plain-dict view of a pilot record.'''
         return asdict(pilot)
@@ -4465,10 +4489,10 @@ class PluginTaskDispatcher(Plugin):
         if verbose:
             summary['pilots'] = [self._pilot_dict(p) for p in live]
             summary['recent_tasks'] = [
-                self._task_dict(t)
+                self._task_summary(t)
                 for t in sorted(ps.tasks.values(),
                                 key=lambda t: t.arrival_ts,
-                                reverse=True)[:50]
+                                reverse=True)[:_RECENT_TASKS]
             ]
             # Pool-level history covers pilots whose member has since been
             # removed (they are in no member's list) -- which is exactly

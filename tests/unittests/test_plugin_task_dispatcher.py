@@ -2930,6 +2930,61 @@ class TestClassPoolSummary:
         assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
 
 
+class TestPoolDetailSize:
+    """The verbose pool view must fit a transport frame however large the
+    pool's tasks are: its ``recent_tasks`` window carries no submitted
+    task payloads (a rhapsody-dialect ``task_dict`` can hold a
+    cloudpickled function of 100s of KB) and no unbounded task error."""
+
+    # Far below the 4 MiB frame cap: the reply also carries pilots.
+    BOUND = 256 * 1024
+
+    def _fill(self, ps, sid, n=200, payload=120 * 1024):
+        blob = 'x' * payload
+        now  = time.time()
+        for i in range(n):
+            ps.tasks[f't.{i}'] = TaskRecord(
+                task_id=f't.{i}', pool='cpu', owning_sid=sid, cmd=[],
+                cwd='', state=TASK_FAILED, arrival_ts=now + i,
+                error='E' * payload,
+                task_dict={'uid': f't.{i}', 'function': f'cloudpickle::{blob}'})
+
+    def test_detail_reply_is_bounded(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _session_with_cpu(client, plugin, sid='A')
+        ps  = _pool(plugin, sid, 'cpu')
+        self._fill(ps, sid)
+
+        r = client.get(f'{plugin.namespace}/pool/{sid}/cpu')
+        assert r.status_code == 200
+        assert len(r.content) < self.BOUND, len(r.content)
+        recent = r.json()['recent_tasks']
+        assert len(recent) == 50
+        assert recent[0]['task_id'] == 't.199'      # newest first
+        assert 'task_dict' not in recent[0]
+        assert len(recent[0]['error']) <= 1024
+
+        r = client.get(f'{plugin.namespace}/fleet/{sid}')
+        assert r.status_code == 200
+        assert len(r.content) < self.BOUND, len(r.content)
+
+    def test_full_record_stays_available(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _session_with_cpu(client, plugin, sid='A')
+        ps  = _pool(plugin, sid, 'cpu')
+        self._fill(ps, sid, n=1)
+
+        r = client.get(f'{plugin.namespace}/task/{sid}/t.0')
+        assert r.status_code == 200
+        t = r.json()
+        assert t['task_dict']['uid'] == 't.0'
+        assert len(t['error']) == 120 * 1024
+        # the summary view leaves the record itself alone
+        assert ps.tasks['t.0'].task_dict is not None
+
+
 class TestPilotFailureIsVisible:
     """A member whose every submit fails must not read as a healthy idle one.
 
