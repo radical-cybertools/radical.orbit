@@ -185,9 +185,12 @@ _CWD_MARKER = '.orbit-cwd'
 
 # The verbose pool view (``pool/{sid}/{name}``, ``fleet/{sid}``) lists the
 # newest ``_RECENT_TASKS`` tasks in their summary form
-# (:meth:`PluginTaskDispatcher._task_summary`), whose ``error`` is cut to
-# ``TASK_ERROR_VIEW_MAX`` characters, so the reply stays well inside a frame.
+# (:meth:`PluginTaskDispatcher._task_summary`, ``error`` cut to
+# ``TASK_ERROR_VIEW_MAX`` characters), and stops early once the listed
+# summaries reach ``_RECENT_TASKS_BYTES`` packed, whatever field is large
+# (``cmd``, ``requirements``, ...).  An eighth of the default frame cap.
 _RECENT_TASKS       = 50
+_RECENT_TASKS_BYTES = 512 * 1024
 TASK_ERROR_VIEW_MAX = 1024
 
 
@@ -4424,13 +4427,33 @@ class PluginTaskDispatcher(Plugin):
         ``error`` whatever the executor reported.  Fifty such records
         outgrew the transport frame cap.  So the summary drops
         ``task_dict`` and cuts ``error`` to ``TASK_ERROR_VIEW_MAX``
-        characters; ``task/{sid}/{task_id}`` still answers the full record.
+        characters (then flagged ``error_truncated``);
+        ``task/{sid}/{task_id}`` still answers the full record.
         '''
         view = asdict(replace(task, task_dict=None))
         del view['task_dict']
         if view['error'] and len(view['error']) > TASK_ERROR_VIEW_MAX:
             view['error'] = view['error'][:TASK_ERROR_VIEW_MAX]
+            view['error_truncated'] = True
         return view
+
+    def _recent_tasks(self, ps: PoolState) -> tuple[list[dict], bool]:
+        '''Return the newest task summaries and whether the window was cut.
+
+        At most ``_RECENT_TASKS`` of them, newest first, and no more than
+        fit ``_RECENT_TASKS_BYTES`` packed; the flag is ``True`` when the
+        byte budget, not the count, ended the list.
+        '''
+        out, used = [], 0
+        newest = sorted(ps.tasks.values(), key=lambda t: t.arrival_ts,
+                        reverse=True)[:_RECENT_TASKS]
+        for t in newest:
+            view  = self._task_summary(t)
+            used += len(msgpack.packb(view, default=str))
+            if used > _RECENT_TASKS_BYTES:
+                return out, True
+            out.append(view)
+        return out, False
 
     def _pilot_dict(self, pilot: PilotRecord) -> dict:
         '''Return the plain-dict view of a pilot record.'''
@@ -4488,12 +4511,8 @@ class PluginTaskDispatcher(Plugin):
         }
         if verbose:
             summary['pilots'] = [self._pilot_dict(p) for p in live]
-            summary['recent_tasks'] = [
-                self._task_summary(t)
-                for t in sorted(ps.tasks.values(),
-                                key=lambda t: t.arrival_ts,
-                                reverse=True)[:_RECENT_TASKS]
-            ]
+            summary['recent_tasks'], summary['recent_tasks_truncated'] = \
+                self._recent_tasks(ps)
             # Pool-level history covers pilots whose member has since been
             # removed (they are in no member's list) -- which is exactly
             # why the pool total is reported rather than summed from the

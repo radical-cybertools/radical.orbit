@@ -2964,10 +2964,34 @@ class TestPoolDetailSize:
         assert recent[0]['task_id'] == 't.199'      # newest first
         assert 'task_dict' not in recent[0]
         assert len(recent[0]['error']) <= 1024
+        assert recent[0]['error_truncated'] is True
+        assert r.json()['recent_tasks_truncated'] is False
 
         r = client.get(f'{plugin.namespace}/fleet/{sid}')
         assert r.status_code == 200
         assert len(r.content) < self.BOUND, len(r.content)
+
+    def test_large_cmd_stops_the_window(self, tmp_path):
+        """Any large field is bounded: here an exec-style ``cmd``."""
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _session_with_cpu(client, plugin, sid='A')
+        ps  = _pool(plugin, sid, 'cpu')
+        now = time.time()
+        for i in range(50):
+            ps.tasks[f't.{i}'] = TaskRecord(
+                task_id=f't.{i}', pool='cpu', owning_sid=sid,
+                cmd=['python', '-c', 'x' * 100 * 1024], cwd='/s',
+                arrival_ts=now + i)
+
+        r = client.get(f'{plugin.namespace}/pool/{sid}/cpu')
+        assert r.status_code == 200
+        assert len(r.content) < 1024 * 1024, len(r.content)
+        d = r.json()
+        assert d['recent_tasks_truncated'] is True
+        assert 0 < len(d['recent_tasks']) < 50
+        assert d['recent_tasks'][0]['task_id'] == 't.49'
+        assert 'error_truncated' not in d['recent_tasks'][0]
 
     def test_full_record_stays_available(self, tmp_path):
         _, plugin = _make_plugin(tmp_path)
