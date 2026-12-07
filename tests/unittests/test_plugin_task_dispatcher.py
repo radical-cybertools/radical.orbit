@@ -3030,30 +3030,39 @@ class TestPoolDetailSize:
         assert r.status_code == 200
         assert len(r.content) < 1024 * 1024, len(r.content)
 
-    def test_fleet_passes_unused_budget_on(self, tmp_path):
-        """Idle pools leave their share to a busy one."""
+    @pytest.mark.parametrize('busy', ['p0', 'p7'])
+    def test_fleet_passes_unused_budget_on(self, tmp_path, busy):
+        """Idle pools leave their share to a busy one, wherever it is."""
         _, plugin = _make_plugin(tmp_path)
         client = TestClient(plugin._app)
         names  = [f'p{i}' for i in range(8)]
         sid    = _register(client, plugin, body={
             'sid': 'A', 'pools': [_pool_dict(name=n) for n in names]})
-        ps  = _pool(plugin, sid, 'p7')
+        ps  = _pool(plugin, sid, busy)
         now = time.time()
         for i in range(50):     # ~250 KiB: over an even 1/8 share
             ps.tasks[f't.{i}'] = TaskRecord(
-                task_id=f't.{i}', pool='p7', owning_sid=sid,
+                task_id=f't.{i}', pool=busy, owning_sid=sid,
                 cmd=['x' * 5 * 1024], cwd='/s', arrival_ts=now + i)
 
-        p7 = client.get(f'{plugin.namespace}/fleet/{sid}').json()['pools']['p7']
-        assert len(p7['recent_tasks']) == 50
-        assert p7['recent_tasks_truncated'] is False
+        d = client.get(f'{plugin.namespace}/fleet/{sid}').json()['pools'][busy]
+        assert len(d['recent_tasks']) == 50
+        assert d['recent_tasks_truncated'] is False
 
     def test_budget_follows_the_frame_cap(self, tmp_path):
-        _, plugin = _make_plugin(tmp_path)
+        app = FastAPI()
+        app.state.endpoint_name    = 'endpoint0'
+        app.state.broker_url       = 'https://localhost:9999'
+        app.state.broker_caller    = None
+        app.state.broker_tap       = None
+        app.state.endpoint_service = MagicMock(_frame_cap=512 * 1024)
+        plugin = PluginTaskDispatcher(
+            app, instance_name='task_dispatcher',
+            state_root=tmp_path / 'state', scratch_root=tmp_path / 'scratch')
+        assert plugin._recent_tasks_bytes == 64 * 1024
         client = TestClient(plugin._app)
         sid = _session_with_cpu(client, plugin, sid='A')
         ps  = _pool(plugin, sid, 'cpu')
-        plugin._recent_tasks_bytes = 64 * 1024     # as from a tuned cap
         now = time.time()
         for i in range(50):
             ps.tasks[f't.{i}'] = TaskRecord(
