@@ -186,13 +186,12 @@ _CWD_MARKER = '.orbit-cwd'
 # The verbose pool view (``pool/{sid}/{name}``, ``fleet/{sid}``) lists the
 # newest ``_RECENT_TASKS`` tasks in their summary form
 # (:meth:`PluginTaskDispatcher._task_summary`, ``error`` cut to
-# ``TASK_ERROR_VIEW_MAX`` characters), at most ``_RECENT_TASKS_BYTES``
-# packed in all, whatever field is large
+# ``TASK_ERROR_VIEW_MAX`` characters), at most an ``_RECENT_TASKS_RATIO``-th
+# of the effective frame cap packed in all, whatever field is large
 # (``cmd``, ``requirements``, ...), skipping any summary that would not fit;
-# ``fleet/{sid}`` splits it across the session's pools.  An eighth of the
-# default frame cap.
+# ``fleet/{sid}`` shares it across the session's pools.
 _RECENT_TASKS       = 50
-_RECENT_TASKS_BYTES = 512 * 1024
+_RECENT_TASKS_RATIO = 8
 TASK_ERROR_VIEW_MAX = 1024
 
 
@@ -1258,6 +1257,8 @@ class PluginTaskDispatcher(Plugin):
         # dominant latency cost of pool mode.
         self._notify_window       = _resolve_notify_window()
         self._notify_batch_bytes  = resolve_frame_cap(app) // BUDGET_RATIO
+        self._recent_tasks_bytes  = resolve_frame_cap(app) \
+                                    // _RECENT_TASKS_RATIO
         self._rh_notify_buf: list[dict]           = []
         self._rh_notify_bytes                     = 0
         self._rh_notify_lock                      = threading.Lock()
@@ -2238,16 +2239,17 @@ class PluginTaskDispatcher(Plugin):
         '''Return this session's fleet snapshot.  Strictly isolated.'''
         sid = request.path_params['sid']
         self._require_known_session(sid)
-        pools  = self._pool_states.get(sid, {})
-        # One reply for all pools: they share the recent-task byte budget.
-        budget = _RECENT_TASKS_BYTES // max(1, len(pools))
-        return {
-            'pools': {
-                name: self._summarize_pool(ps, verbose=True,
-                                           task_budget=budget)
-                for name, ps in pools.items()
-            }
-        }
+        pools = self._pool_states.get(sid, {})
+        # One reply for all pools: they share the recent-task byte budget,
+        # each getting an even share of what the ones before left unused.
+        left, out = self._recent_tasks_bytes, {}
+        for i, (name, ps) in enumerate(pools.items()):
+            share = left // (len(pools) - i)
+            out[name] = self._summarize_pool(ps, verbose=True,
+                                             task_budget=share)
+            left -= sum(len(msgpack.packb(t, default=str))
+                        for t in out[name]['recent_tasks'])
+        return {'pools': out}
 
     async def _route_submit(self, request: Request) -> dict:
         '''Submit a task in pool mode or endpoint mode.'''
@@ -4445,8 +4447,7 @@ class PluginTaskDispatcher(Plugin):
         return view
 
     def _recent_tasks(self, ps: PoolState,
-                      budget: int = _RECENT_TASKS_BYTES
-                      ) -> tuple[list[dict], bool]:
+                      budget: int) -> tuple[list[dict], bool]:
         '''Return the newest task summaries and whether any was left out.
 
         Of the ``_RECENT_TASKS`` newest tasks, newest first, those whose
@@ -4485,7 +4486,7 @@ class PluginTaskDispatcher(Plugin):
         }
 
     def _summarize_pool(self, ps: PoolState, verbose: bool = False,
-                        task_budget: int = _RECENT_TASKS_BYTES) -> dict:
+                        task_budget: int | None = None) -> dict:
         '''Return a summary dict for one pool (optionally verbose).
 
         Every pre-121 key stays exactly as it was — the flat
@@ -4523,6 +4524,8 @@ class PluginTaskDispatcher(Plugin):
         }
         if verbose:
             summary['pilots'] = [self._pilot_dict(p) for p in live]
+            if task_budget is None:
+                task_budget = self._recent_tasks_bytes
             summary['recent_tasks'], summary['recent_tasks_truncated'] = \
                 self._recent_tasks(ps, task_budget)
             # Pool-level history covers pilots whose member has since been

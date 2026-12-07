@@ -3030,6 +3030,39 @@ class TestPoolDetailSize:
         assert r.status_code == 200
         assert len(r.content) < 1024 * 1024, len(r.content)
 
+    def test_fleet_passes_unused_budget_on(self, tmp_path):
+        """Idle pools leave their share to a busy one."""
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        names  = [f'p{i}' for i in range(8)]
+        sid    = _register(client, plugin, body={
+            'sid': 'A', 'pools': [_pool_dict(name=n) for n in names]})
+        ps  = _pool(plugin, sid, 'p7')
+        now = time.time()
+        for i in range(50):     # ~250 KiB: over an even 1/8 share
+            ps.tasks[f't.{i}'] = TaskRecord(
+                task_id=f't.{i}', pool='p7', owning_sid=sid,
+                cmd=['x' * 5 * 1024], cwd='/s', arrival_ts=now + i)
+
+        p7 = client.get(f'{plugin.namespace}/fleet/{sid}').json()['pools']['p7']
+        assert len(p7['recent_tasks']) == 50
+        assert p7['recent_tasks_truncated'] is False
+
+    def test_budget_follows_the_frame_cap(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _session_with_cpu(client, plugin, sid='A')
+        ps  = _pool(plugin, sid, 'cpu')
+        plugin._recent_tasks_bytes = 64 * 1024     # as from a tuned cap
+        now = time.time()
+        for i in range(50):
+            ps.tasks[f't.{i}'] = TaskRecord(
+                task_id=f't.{i}', pool='cpu', owning_sid=sid,
+                cmd=['x' * 10 * 1024], cwd='/s', arrival_ts=now + i)
+        d = client.get(f'{plugin.namespace}/pool/{sid}/cpu').json()
+        assert d['recent_tasks_truncated'] is True
+        assert len(d['recent_tasks']) < 7
+
     def test_full_record_stays_available(self, tmp_path):
         _, plugin = _make_plugin(tmp_path)
         client = TestClient(plugin._app)
