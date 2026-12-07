@@ -436,12 +436,12 @@ therefore grows with its pilot count; `recent_tasks` stays capped at 50.
 `recent_tasks` (verbose view, also in `fleet/{sid}`) lists the 50 newest
 tasks in **summary** form: the task record without `task_dict` (the
 submitted rhapsody-dialect task, which may hold a cloudpickled function of
-any size) and with `error` cut to 1024 characters (then
-`error_truncated: true`).  The list also stops once its summaries reach
-512 KiB packed (large `cmd` lists, say); `recent_tasks_truncated` is `true`
-then.  Before, the full records were listed, and fifty large tasks pushed
-the reply past the transport frame cap (4 MiB by default; a 500 on every
-call).  `GET task/{sid}/{task_id}` still returns the full record.
+any size) and with `error` cut to 1024 characters (`error_truncated`
+says whether it was).  The summaries listed fit 512 KiB packed in all
+(`fleet/{sid}` splits that across the session's pools); a task whose
+summary does not fit (a huge `cmd`, say) is left out and
+`recent_tasks_truncated` is `true`.  This keeps the reply well inside the
+transport frame cap.  `GET task/{sid}/{task_id}` returns the full record.
 
 ### `submit/{sid}` body
 

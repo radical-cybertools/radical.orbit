@@ -2991,7 +2991,44 @@ class TestPoolDetailSize:
         assert d['recent_tasks_truncated'] is True
         assert 0 < len(d['recent_tasks']) < 50
         assert d['recent_tasks'][0]['task_id'] == 't.49'
-        assert 'error_truncated' not in d['recent_tasks'][0]
+        assert d['recent_tasks'][0]['error_truncated'] is False
+
+    def test_one_huge_task_hides_no_others(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _session_with_cpu(client, plugin, sid='A')
+        ps  = _pool(plugin, sid, 'cpu')
+        now = time.time()
+        for i in range(5):
+            ps.tasks[f't.{i}'] = TaskRecord(
+                task_id=f't.{i}', pool='cpu', owning_sid=sid,
+                cmd=['true'], cwd='/s', arrival_ts=now + i)
+        ps.tasks['t.huge'] = TaskRecord(
+            task_id='t.huge', pool='cpu', owning_sid=sid,
+            cmd=['x' * 600 * 1024], cwd='/s', arrival_ts=now + 10)
+
+        d = client.get(f'{plugin.namespace}/pool/{sid}/cpu').json()
+        assert d['recent_tasks_truncated'] is True
+        assert [t['task_id'] for t in d['recent_tasks']] == \
+            ['t.4', 't.3', 't.2', 't.1', 't.0']
+
+    def test_fleet_shares_the_budget(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        names  = [f'p{i}' for i in range(8)]
+        sid    = _register(client, plugin, body={
+            'sid': 'A', 'pools': [_pool_dict(name=n) for n in names]})
+        now = time.time()
+        for n in names:
+            ps = _pool(plugin, sid, n)
+            for i in range(50):
+                ps.tasks[f't.{i}'] = TaskRecord(
+                    task_id=f't.{i}', pool=n, owning_sid=sid,
+                    cmd=['x' * 20 * 1024], cwd='/s', arrival_ts=now + i)
+
+        r = client.get(f'{plugin.namespace}/fleet/{sid}')
+        assert r.status_code == 200
+        assert len(r.content) < 1024 * 1024, len(r.content)
 
     def test_full_record_stays_available(self, tmp_path):
         _, plugin = _make_plugin(tmp_path)

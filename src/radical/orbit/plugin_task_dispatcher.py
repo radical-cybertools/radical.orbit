@@ -186,9 +186,11 @@ _CWD_MARKER = '.orbit-cwd'
 # The verbose pool view (``pool/{sid}/{name}``, ``fleet/{sid}``) lists the
 # newest ``_RECENT_TASKS`` tasks in their summary form
 # (:meth:`PluginTaskDispatcher._task_summary`, ``error`` cut to
-# ``TASK_ERROR_VIEW_MAX`` characters), and stops early once the listed
-# summaries reach ``_RECENT_TASKS_BYTES`` packed, whatever field is large
-# (``cmd``, ``requirements``, ...).  An eighth of the default frame cap.
+# ``TASK_ERROR_VIEW_MAX`` characters), at most ``_RECENT_TASKS_BYTES``
+# packed in all, whatever field is large
+# (``cmd``, ``requirements``, ...), skipping any summary that would not fit;
+# ``fleet/{sid}`` splits it across the session's pools.  An eighth of the
+# default frame cap.
 _RECENT_TASKS       = 50
 _RECENT_TASKS_BYTES = 512 * 1024
 TASK_ERROR_VIEW_MAX = 1024
@@ -2236,10 +2238,14 @@ class PluginTaskDispatcher(Plugin):
         '''Return this session's fleet snapshot.  Strictly isolated.'''
         sid = request.path_params['sid']
         self._require_known_session(sid)
+        pools  = self._pool_states.get(sid, {})
+        # One reply for all pools: they share the recent-task byte budget.
+        budget = _RECENT_TASKS_BYTES // max(1, len(pools))
         return {
             'pools': {
-                name: self._summarize_pool(ps, verbose=True)
-                for name, ps in self._pool_states.get(sid, {}).items()
+                name: self._summarize_pool(ps, verbose=True,
+                                           task_budget=budget)
+                for name, ps in pools.items()
             }
         }
 
@@ -4432,28 +4438,33 @@ class PluginTaskDispatcher(Plugin):
         '''
         view = asdict(replace(task, task_dict=None))
         del view['task_dict']
-        if view['error'] and len(view['error']) > TASK_ERROR_VIEW_MAX:
+        cut = bool(view['error']) and len(view['error']) > TASK_ERROR_VIEW_MAX
+        if cut:
             view['error'] = view['error'][:TASK_ERROR_VIEW_MAX]
-            view['error_truncated'] = True
+        view['error_truncated'] = cut
         return view
 
-    def _recent_tasks(self, ps: PoolState) -> tuple[list[dict], bool]:
-        '''Return the newest task summaries and whether the window was cut.
+    def _recent_tasks(self, ps: PoolState,
+                      budget: int = _RECENT_TASKS_BYTES
+                      ) -> tuple[list[dict], bool]:
+        '''Return the newest task summaries and whether any was left out.
 
-        At most ``_RECENT_TASKS`` of them, newest first, and no more than
-        fit ``_RECENT_TASKS_BYTES`` packed; the flag is ``True`` when the
-        byte budget, not the count, ended the list.
+        Of the ``_RECENT_TASKS`` newest tasks, newest first, those whose
+        summaries fit *budget* bytes packed; one that does not fit is
+        skipped (flag ``True``), so a single huge task hides no others.
         '''
-        out, used = [], 0
+        out, used, cut = [], 0, False
         newest = sorted(ps.tasks.values(), key=lambda t: t.arrival_ts,
                         reverse=True)[:_RECENT_TASKS]
         for t in newest:
-            view  = self._task_summary(t)
-            used += len(msgpack.packb(view, default=str))
-            if used > _RECENT_TASKS_BYTES:
-                return out, True
+            view = self._task_summary(t)
+            size = len(msgpack.packb(view, default=str))
+            if used + size > budget:
+                cut = True
+                continue
+            used += size
             out.append(view)
-        return out, False
+        return out, cut
 
     def _pilot_dict(self, pilot: PilotRecord) -> dict:
         '''Return the plain-dict view of a pilot record.'''
@@ -4473,7 +4484,8 @@ class PluginTaskDispatcher(Plugin):
             for name, size in sizes.items()
         }
 
-    def _summarize_pool(self, ps: PoolState, verbose: bool = False) -> dict:
+    def _summarize_pool(self, ps: PoolState, verbose: bool = False,
+                        task_budget: int = _RECENT_TASKS_BYTES) -> dict:
         '''Return a summary dict for one pool (optionally verbose).
 
         Every pre-121 key stays exactly as it was — the flat
@@ -4512,7 +4524,7 @@ class PluginTaskDispatcher(Plugin):
         if verbose:
             summary['pilots'] = [self._pilot_dict(p) for p in live]
             summary['recent_tasks'], summary['recent_tasks_truncated'] = \
-                self._recent_tasks(ps)
+                self._recent_tasks(ps, task_budget)
             # Pool-level history covers pilots whose member has since been
             # removed (they are in no member's list) -- which is exactly
             # why the pool total is reported rather than summed from the
