@@ -3,12 +3,15 @@
 Covers: record dataclasses, atomic JSON I/O helpers (``write_json_atomic`` /
 ``read_json``), record (de)serialisation (``record_from_dict`` /
 ``records_from`` / ``records_to``), and the per-pool durable store
-(``PoolStore``).  There is no append log, snapshot overlay, or compaction —
-persistence is one ``state.json`` per pool, rewritten atomically on every
-mutation; recovery is a single ``json.load``.
+(``PoolStore``): one SQLite database per pool, row-level upserts, recovery
+of pilots and live tasks only, and the one-time import of a legacy
+``state.json``.
 """
 
+from dataclasses import asdict
 from pathlib import Path
+
+import pytest
 
 from radical.orbit.task_dispatcher_state import (
     PilotRecord, TaskRecord, PoolStore,
@@ -16,7 +19,7 @@ from radical.orbit.task_dispatcher_state import (
     record_from_dict, records_from, records_to,
     PILOT_PENDING, PILOT_STARTING, PILOT_ACTIVE, PILOT_DONE, PILOT_FAILED,
     PILOT_TERMINAL_STATES, PILOT_LIVE_STATES,
-    TASK_RUNNING, TASK_DONE, TASK_FAILED, TASK_CANCELED,
+    TASK_QUEUED, TASK_RUNNING, TASK_DONE, TASK_FAILED, TASK_CANCELED,
     TASK_TERMINAL_STATES,
 )
 
@@ -230,68 +233,164 @@ class TestRecordSerialisation:
 
 
 # ---------------------------------------------------------------------------
-# PoolStore — one atomic state.json per pool
+# PoolStore — one SQLite database per pool
 # ---------------------------------------------------------------------------
+
+def _pilot(pid='p.1', **kw):
+    return PilotRecord(pid=pid, pool='cpu', size_key='s',
+                       rhapsody_backend='concurrent', **kw)
+
+
+def _task(tid='t.1', **kw):
+    kw.setdefault('cmd', ['echo'])
+    kw.setdefault('cwd', '/tmp')
+    return TaskRecord(task_id=tid, pool='cpu', **kw)
+
 
 class TestPoolStore:
 
-    def test_load_missing_file_returns_empty_dict(self, tmp_path: Path):
-        store = PoolStore(tmp_path / 'pool' / 'state.json')
-        assert store.load() == {}
-
-    def test_save_creates_parent_dirs(self, tmp_path: Path):
-        nested = tmp_path / 'a' / 'b' / 'state.json'
-        PoolStore(nested)
-        assert nested.parent.is_dir()
-
-    def test_path_property(self, tmp_path: Path):
-        path = tmp_path / 'state.json'
-        store = PoolStore(path)
-        assert store.path == path
-
-    def test_save_and_load_round_trip(self, tmp_path: Path):
-        store = PoolStore(tmp_path / 'state.json')
-        pilots = {'p.1': PilotRecord(pid='p.1', pool='cpu', size_key='s',
-                                     rhapsody_backend='concurrent',
-                                     state=PILOT_ACTIVE, capacity=4)}
-        tasks = {'t.1': TaskRecord(task_id='t.1', pool='cpu',
-                                   cmd=['echo'], cwd='/tmp',
-                                   state=TASK_RUNNING)}
-        store.save('sid-1', {'name': 'cpu', 'queue': 'batch'}, pilots, tasks)
-
+    def test_load_empty_dir(self, tmp_path: Path):
+        store   = PoolStore(tmp_path / 'pool')
         payload = store.load()
+        assert payload['config'] is None
+        assert payload['pilots'] == {} and payload['tasks'] == {}
+        assert store.path == tmp_path / 'pool' / 'state.db'
+
+    def test_rollback_journal_and_full_sync(self, tmp_path: Path):
+        store = PoolStore(tmp_path)
+        store.write(meta={'config': {}})
+        db = store._db()
+        # no WAL: it does not work on network filesystems
+        assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'delete'
+        assert db.execute('PRAGMA synchronous').fetchone()[0] == 2  # FULL
+
+    def test_round_trip_live_tasks_only(self, tmp_path: Path):
+        store = PoolStore(tmp_path)
+        store.write(meta={'owning_sid': 'sid-1',
+                          'config': {'name': 'cpu', 'queue': 'batch'}},
+                    pilots=[_pilot(state=PILOT_ACTIVE, capacity=4)],
+                    tasks=[_task('t.run', state=TASK_RUNNING),
+                           _task('t.q', state=TASK_QUEUED,
+                                 task_dict={'uid': 't.q', 'fn': 'abc='}),
+                           _task('t.done', state=TASK_DONE, exit_code=0)])
+
+        payload = PoolStore(tmp_path).load()
         assert payload['owning_sid'] == 'sid-1'
         assert payload['config'] == {'name': 'cpu', 'queue': 'batch'}
+        assert payload['pilots']['p.1'].capacity == 4
+        assert set(payload['tasks']) == {'t.run', 't.q'}   # no finished task
+        assert payload['tasks']['t.q'].task_dict == {'uid': 't.q',
+                                                     'fn': 'abc='}
+        assert payload['tasks']['t.run'].cmd == ['echo']
+        assert not payload['tasks']['t.run']._dirty
 
-        restored_pilots = records_from(payload['pilots'], PilotRecord)
-        restored_tasks  = records_from(payload['tasks'],  TaskRecord)
-        assert restored_pilots['p.1'].state == PILOT_ACTIVE
-        assert restored_pilots['p.1'].capacity == 4
-        assert restored_tasks['t.1'].state == TASK_RUNNING
-        assert restored_tasks['t.1'].cmd == ['echo']
+        done = store.load_task('t.done')
+        assert done.state == TASK_DONE and done.exit_code == 0
+        assert store.load_task('nope') is None
 
-    def test_save_overwrites_previous_state(self, tmp_path: Path):
-        store = PoolStore(tmp_path / 'state.json')
-        store.save('sid', {}, {}, {})
-        pilots = {'p.1': PilotRecord(pid='p.1', pool='cpu', size_key='s',
-                                     rhapsody_backend='concurrent')}
-        store.save('sid', {}, pilots, {})
-        payload = store.load()
-        assert set(payload['pilots'].keys()) == {'p.1'}
+    def test_upsert_replaces_row(self, tmp_path: Path):
+        store = PoolStore(tmp_path)
+        t = _task(state=TASK_RUNNING)
+        store.write(tasks=[t])
+        t.state = TASK_DONE
+        store.write(tasks=[t])
+        assert store.count('tasks') == 1
+        assert store.load_task('t.1').state == TASK_DONE
 
-    def test_save_empty_pools_and_tasks(self, tmp_path: Path):
-        store = PoolStore(tmp_path / 'state.json')
-        store.save('sid', {'name': 'cpu'}, {}, {})
-        payload = store.load()
-        assert payload['pilots'] == {}
-        assert payload['tasks']  == {}
+    def test_write_returns_rows_and_skips_empty(self, tmp_path: Path):
+        store = PoolStore(tmp_path)
+        assert store.write() == 0
+        assert store.write(meta={'a': 1}, pilots=[_pilot()],
+                           tasks=[_task(), _task('t.2')]) == 4
+
+    def test_reopens_after_close(self, tmp_path: Path):
+        store = PoolStore(tmp_path)
+        store.write(tasks=[_task()])
+        store.close()
+        store.write(tasks=[_task('t.2')])        # a late flush
+        assert store.count('tasks') == 2
+
+    def test_failed_transaction_rolls_back(self, tmp_path: Path):
+        """One transaction per write: a bad task row takes the pilot row
+        of the same write down with it."""
+        import sqlite3
+        store = PoolStore(tmp_path)
+        bad = _task()
+        bad.state = None                             # violates NOT NULL
+        with pytest.raises(sqlite3.IntegrityError):
+            store.write(pilots=[_pilot()], tasks=[bad])
+        assert store.count('pilots') == 0
+        assert store.write(pilots=[_pilot()]) == 1   # connection still usable
+
+    def test_read_header_db_and_legacy(self, tmp_path: Path):
+        assert PoolStore.read_header(tmp_path) is None
+        legacy = tmp_path / 'legacy'
+        write_json_atomic(legacy / 'state.json',
+                          {'owning_sid': 's', 'config': {'name': 'x'}})
+        assert PoolStore.read_header(legacy)['config'] == {'name': 'x'}
+
+        store = PoolStore(tmp_path / 'db')
+        store.write(meta={'owning_sid': 's', 'config': {'name': 'y'}})
+        hdr = PoolStore.read_header(tmp_path / 'db')
+        assert hdr == {'owning_sid': 's', 'config': {'name': 'y'}}
+
+    def test_migrates_legacy_state_json_once(self, tmp_path: Path):
+        legacy = {
+            'owning_sid': 'sid-1',
+            'config'    : {'name': 'cpu'},
+            'pilots'    : records_to({'p.1': _pilot(state=PILOT_ACTIVE)}),
+            'tasks'     : records_to({
+                't.run' : _task('t.run',  state=TASK_RUNNING),
+                't.done': _task('t.done', state=TASK_DONE)}),
+        }
+        write_json_atomic(tmp_path / 'state.json', legacy)
+
+        payload = PoolStore(tmp_path).load()
+        assert payload['config'] == {'name': 'cpu'}
+        assert set(payload['pilots']) == {'p.1'}
+        assert set(payload['tasks'])  == {'t.run'}
+        assert not (tmp_path / 'state.json').exists()
+        kept = tmp_path / 'state.json.migrated'
+        assert read_json(kept) == legacy           # kept, not deleted
+
+        # a second load reads the database, never the old file again
+        store = PoolStore(tmp_path)
+        assert store.load_task('t.done').state == TASK_DONE
+        assert store.count('tasks') == 2
+
+    def test_no_migration_when_db_exists(self, tmp_path: Path):
+        store = PoolStore(tmp_path)
+        store.write(meta={'config': {'name': 'db'}})
+        write_json_atomic(tmp_path / 'state.json',
+                          {'config': {'name': 'json'}})
+        assert PoolStore(tmp_path).load()['config'] == {'name': 'db'}
+        # the stale file is set aside, not imported
+        assert not (tmp_path / 'state.json').exists()
+        assert (tmp_path / 'state.json.migrated').exists()
+
+
+class TestTaskDirtyFlag:
+
+    def test_new_record_is_dirty(self):
+        assert _task()._dirty
+
+    def test_assignment_marks_dirty(self, tmp_path: Path):
+        store = PoolStore(tmp_path)
+        store.write(tasks=[_task()])
+        t = store.load_task('t.1')
+        assert not t._dirty
+        t.state = TASK_DONE
+        assert t._dirty
+
+    def test_flag_is_not_a_field(self):
+        assert '_dirty' not in asdict(_task())
+        assert _task() == _task()
 
 
 # ---------------------------------------------------------------------------
 # Capability-class record fields (plan 121 §3.3)
 # ---------------------------------------------------------------------------
 
-from dataclasses import asdict                                  # noqa: E402
 
 from radical.orbit.task_dispatcher_state import node_hours      # noqa: E402
 

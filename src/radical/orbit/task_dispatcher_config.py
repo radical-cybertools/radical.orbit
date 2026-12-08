@@ -212,6 +212,11 @@ class PoolConfig:
       member (first by declaration order), recomputed on every parse.
 
     Either way every runtime code path reads ``members`` only.
+
+    Memory (pool-level, either shape): ``task_history`` -- how many
+    finished tasks the dispatcher keeps in memory per pool (default 1000).
+    Older ones are dropped from memory once written to the pool's
+    ``state.db``; a status query for one still answers from there.
     '''
     name            : str                # unique within (name, endpoint_name) tuple
     queue           : str                # batch queue name
@@ -228,6 +233,8 @@ class PoolConfig:
     pool_class      : str  = ''          # '' = unclassified (legacy pools)
     members         : dict[str, PoolMember] = field(default_factory=dict)
     multi_member    : bool = False       # the declaration carried 'members'
+    # -- memory --------------------------------------------------------------
+    task_history    : int  = 1000        # finished tasks kept in memory
 
     def __post_init__(self) -> None:
         '''Synthesise the implicit member, or project the primary member.
@@ -436,6 +443,13 @@ def _parse_pool(d: Any, source: str, *,
         raise PoolConfigError(
             f"{source}: 'strategy_config' must be an object")
 
+    task_history = d.get('task_history', 1000)
+    if isinstance(task_history, bool) or not isinstance(task_history, int) \
+            or task_history < 0:
+        raise PoolConfigError(
+            f"{source}: 'task_history' must be a non-negative integer "
+            f"(got {task_history!r})")
+
     cfg = PoolConfig(
         name            = name,
         **resource,
@@ -444,6 +458,7 @@ def _parse_pool(d: Any, source: str, *,
         pool_class      = pool_class,
         members         = members,
         multi_member    = multi_member,
+        task_history    = task_history,
     )
 
     # Trial-instantiate the policy so an invalid ``strategy_config`` (e.g. a

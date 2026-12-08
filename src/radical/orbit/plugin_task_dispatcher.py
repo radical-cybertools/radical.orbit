@@ -4,7 +4,7 @@ Task dispatcher plugin — elastic multi-pool task routing for radical.orbit.
 Hosts one :class:`PoolState` per pool.  Each ``PoolState`` owns a dispatch
 policy (resolved from ``PoolConfig.strategy`` through the manual registry
 in :mod:`~radical.orbit.task_dispatcher_policy`; default ``conservative``),
-a pilot ledger + pending task queue (one atomic ``state.json``), and a
+a pilot ledger + pending task queue (one SQLite ``state.db`` per pool), and a
 shared-FS scratch area.
 
 The dispatcher is a **broker-hosted plugin**: it runs on the broker's
@@ -42,6 +42,7 @@ import logging
 import math
 import os
 import shutil
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -71,7 +72,7 @@ from .task_dispatcher_config            import (
 from .task_dispatcher_match             import NO_MPI_BACKENDS
 from .task_dispatcher_state             import (
     PilotRecord, TaskRecord, PoolStore, node_hours,
-    records_from, read_json, write_json_atomic,
+    read_json, write_json_atomic, pilot_row,
     PILOT_PENDING, PILOT_STARTING, PILOT_ACTIVE,
     PILOT_DONE, PILOT_FAILED, PILOT_LIVE_STATES, PILOT_ERROR_MAX,
     TASK_QUEUED, TASK_RUNNING, TASK_DONE, TASK_FAILED, TASK_CANCELED,
@@ -95,6 +96,7 @@ _DEFAULT_SCRATCH_ROOT = None
 # older than this threshold is removed by the housekeeping tick.
 _STATE_PRUNE_DAYS    = 30
 _PRUNE_INTERVAL_SEC  = 86400.0   # stale-dir pruning: once a day
+_PERSIST_RETRY_SEC   = 5.0       # a failed pool persist is retried
 
 # Housekeeping tick frequency.
 _TICK_INTERVAL_SEC = 5.0
@@ -614,7 +616,10 @@ class PoolState:
 
     Distinct from :class:`PoolConfig`, which is the static declaration.
     :class:`PoolState` holds the live fleet, pending queue, and policy
-    instance, and persists everything to one atomic ``state.json``.
+    instance, and persists them to the pool's ``state.db`` (see
+    :class:`PoolStore`).  Finished tasks beyond ``config.task_history`` are
+    dropped from memory after a persist; :meth:`get_task` still finds them
+    in the database.
 
     Concurrency model: all mutations happen from the plugin's asyncio event
     loop thread, so no in-state locking is needed.
@@ -624,22 +629,28 @@ class PoolState:
                  scratch_base: Path,
                  plugin: 'PluginTaskDispatcher',
                  owning_sid: str = '') -> None:
-        self.config       = config
-        self.state_dir    = state_dir
-        self.scratch_base = scratch_base
-        self.owning_sid   = owning_sid
-        self._plugin      = plugin
+        self.config           = config
+        self.state_dir        = state_dir
+        self.scratch_base     = scratch_base
+        self.owning_sid       = owning_sid
+        self._plugin          = plugin
+        self._persist_failing = False   # a failure streak: logged once
 
         state_dir.mkdir(parents=True, exist_ok=True)
         scratch_base.mkdir(parents=True, exist_ok=True)
 
-        # Single atomic per-pool store: config + pilots + tasks.
-        self.store = PoolStore(state_dir / 'state.json')
-        payload = self.store.load()
-        self.pilots: dict[str, PilotRecord] = records_from(
-            payload.get('pilots'), PilotRecord)
-        self.tasks:  dict[str, TaskRecord]  = records_from(
-            payload.get('tasks'), TaskRecord)
+        # Per-pool SQLite store.  Recovery loads the pilots and the live
+        # tasks; finished tasks stay on disk.
+        self.store   = PoolStore(state_dir)
+        payload      = self.store.load()
+        self.pilots: dict[str, PilotRecord] = payload['pilots']
+        self.tasks:  dict[str, TaskRecord]  = payload['tasks']
+
+        # What the database last saw: the config, and each pilot's row
+        # (pilots are few, so a changed one is found by comparing rows).
+        self._saved_meta:   dict[str, Any] = {}
+        self._saved_pilots: dict[str, tuple] = {
+            pid: pilot_row(p) for pid, p in self.pilots.items()}
 
         # A pre-121 pilot record carries no size / endpoint snapshot:
         # backfill it once, here, from its member, so every later reader
@@ -755,7 +766,7 @@ class PoolState:
     def spool_dir(self, task_id: str) -> Path:
         '''Return the broker-local input spool dir for one task.
 
-        Lives under the pool's *state* dir, beside its ``state.json``, so
+        Lives under the pool's *state* dir, beside its ``state.db``, so
         it is broker-local by construction whatever the member's
         filesystem looks like.
         '''
@@ -777,13 +788,132 @@ class PoolState:
             log.warning('task_dispatcher: could not drop spool for %s: %s',
                         task_id, e)
 
-    def persist(self) -> None:
-        '''Rewrite this pool's ``state.json`` atomically.'''
-        self.store.save(self.owning_sid, self.config.to_dict(),
-                        self.pilots, self.tasks)
+    def get_task(self, task_id: str,
+                 strict: bool = False) -> TaskRecord | None:
+        '''Return one task's record: from memory, else from the database
+        -- a finished task dropped from memory.
+
+        A record read back from the database is a detached copy: it is
+        terminal, and every path that changes a terminal task replaces the
+        record rather than mutating it.
+        '''
+        rec = self.tasks.get(task_id)
+        if rec is None:
+            try:
+                rec = self.store.load_task(task_id)
+            except sqlite3.Error as e:
+                # *strict* (a client route): the error is raised, since a
+                # miss could re-run a finished task; else it reads as a
+                # miss, as a persist fails without raising
+                if strict:
+                    raise
+                log.warning('task_dispatcher: pool %s/%s: cannot read task '
+                            '%s: %s', self.owning_sid, self.config.name,
+                            task_id, e)
+        return rec
+
+    def get_tasks(self, task_ids: list[str],
+                  strict: bool = False) -> dict[str, TaskRecord]:
+        '''Return the records of *task_ids* that exist, as :meth:`get_task`
+        would, with one database query for all the misses.'''
+        out    = {tid: self.tasks[tid] for tid in task_ids
+                  if tid in self.tasks}
+        missed = [tid for tid in task_ids if tid not in out]
+        if missed:
+            try:
+                out.update(self.store.load_tasks(missed))
+            except sqlite3.Error as e:
+                if strict:
+                    raise
+                log.warning('task_dispatcher: pool %s/%s: cannot read '
+                            '%d task(s): %s', self.owning_sid,
+                            self.config.name, len(missed), e)
+        return out
+
+    def persist(self, strict: bool = False) -> int:
+        '''Write what changed since the last persist, in one transaction.
+
+        The config (and owning sid) row is written when it changed, each
+        pilot row when it differs from the one last written, and each task
+        whose record was assigned to since (its ``_dirty`` flag).  Then
+        finished tasks beyond ``config.task_history`` are dropped from
+        memory.  Returns the number of rows written.
+
+        A store error (locked, I/O, disk full) is logged, the rows stay
+        dirty, and the plugin retries the pool after
+        :data:`_PERSIST_RETRY_SEC`, so the caller (drain, routes, the
+        notification flush) goes on with its in-memory state.  With
+        *strict* (a submit, whose ack promises the task is on disk) the
+        error is raised too, after the retry is armed.
+        '''
+        try:
+            written = self._write_changes()
+        except Exception as e:
+            self._persist_failed(e)
+            if strict:
+                raise
+            return 0
+        if self._persist_failing:
+            self._persist_failing = False
+            log.info('task_dispatcher: pool %s/%s persists again',
+                     self.owning_sid, self.config.name)
+        self._evict_finished()
+        return written
+
+    def _persist_failed(self, err: Exception) -> None:
+        '''Log a failed persist (the traceback once per failure streak)
+        and ask the plugin to retry this pool.'''
+        if self._persist_failing:
+            log.warning('task_dispatcher: pool %s/%s still not persisted: '
+                        '%s', self.owning_sid, self.config.name, err)
+        else:
+            self._persist_failing = True
+            log.exception('task_dispatcher: persist of pool %s/%s failed; '
+                          'retrying', self.owning_sid, self.config.name)
+        if self._plugin is not None:
+            self._plugin._retry_persist(self.owning_sid, self.config.name)
+
+    def _write_changes(self) -> int:
+        '''The write of :meth:`persist`; raises on a store error.'''
+        meta = {'owning_sid': self.owning_sid,
+                'config'    : self.config.to_dict()}
+        meta = {k: v for k, v in meta.items()
+                if self._saved_meta.get(k) != v}
+        pilots = []
+        rows   = {}
+        for pid, p in self.pilots.items():
+            row = pilot_row(p)
+            if self._saved_pilots.get(pid) != row:
+                pilots.append(p)
+                rows[pid] = row
+        tasks = [t for t in self.tasks.values() if t._dirty]
+        written = self.store.write(meta=meta, pilots=pilots, tasks=tasks)
+        self._saved_meta.update(meta)
+        self._saved_pilots.update(rows)
+        for t in tasks:
+            t._dirty = False
+        return written
+
+    def _evict_finished(self) -> None:
+        '''Drop the oldest finished tasks beyond ``config.task_history``.
+
+        Runs after a persist, so every dropped record is already on disk.
+        With a zero notify window that persist runs inline, before the
+        task's terminal notification is built: the notification is built
+        from the task object, not looked up here.  A tenth of the cap as slack
+        keeps the sort off the per-event path.
+        '''
+        cap      = self.config.task_history
+        finished = [t for t in self.tasks.values() if t.is_terminal()]
+        if len(finished) <= cap + cap // 10:
+            return
+        finished.sort(key=lambda t: t.finished_at or 0.0)
+        for t in finished[:len(finished) - cap]:
+            del self.tasks[t.task_id]
 
     def close(self) -> None:
         '''Release per-pool resources: drop the whole input spool.'''
+        self.store.close()
         try:
             shutil.rmtree(self.state_dir / 'inputs')
         except FileNotFoundError:
@@ -1269,6 +1399,10 @@ class PluginTaskDispatcher(Plugin):
         self._rh_notify_bytes                     = 0
         self._rh_notify_lock                      = threading.Lock()
         self._rh_flush_scheduled                  = False
+        # pools whose persist failed, retried on their own timer
+        self._persist_retry: set[tuple[str, str]] = set()
+        self._persist_retry_armed                 = False
+        self._retry_task: asyncio.Task | None     = None
         self._dirty_pools: set[tuple[str, str]]   = set()
 
         # Single housekeeping loop; started once a running loop exists.
@@ -1362,7 +1496,7 @@ class PluginTaskDispatcher(Plugin):
         is a no-op when the dispatcher already replayed them.
 
         *state_dir* is passed by replay so the pool attaches to the exact
-        directory its ``state.json`` was read from.
+        directory its state was read from.
         '''
         if cfg.endpoint_name is None and not cfg.multi_member:
             # Only a legacy pool auto-picks: a class pool's endpoint_name
@@ -1415,9 +1549,10 @@ class PluginTaskDispatcher(Plugin):
     def _replay_state(self) -> None:
         '''Rebuild pools for ALL sessions from the sid-scoped durable store.
 
-        Scan ``<state_root>/<sid>/<pool>__<endpoint>/state.json``, reload each
-        pool's config, and re-materialise its :class:`PoolState` (which loads
-        the pilot/task maps).  Owner reconnection then reconciles naturally; a
+        Scan ``<state_root>/<sid>/<pool>__<endpoint>/state.db`` (or a legacy
+        ``state.json``, imported on load), reload each pool's config, and
+        re-materialise its :class:`PoolState` (which loads the pilots and
+        live tasks).  Owner reconnection then reconciles naturally; a
         pool whose owner never returns stays dormant (housekeeping ticks only
         pools of live sessions).
         '''
@@ -1428,13 +1563,12 @@ class PluginTaskDispatcher(Plugin):
                 continue
             sid = sid_dir.name
             for pool_dir in sorted(sid_dir.iterdir()):
-                cfg_path = pool_dir / 'state.json'
-                if not (pool_dir.is_dir() and cfg_path.is_file()):
-                    continue
-                payload = read_json(cfg_path, default=None)
-                if not isinstance(payload, dict) or 'config' not in payload:
+                if not pool_dir.is_dir():
                     continue
                 try:
+                    payload = PoolStore.read_header(pool_dir)
+                    if payload is None:
+                        continue
                     cfg = self._pool_config_from_dict(payload['config'])
                     self._materialise_pool(sid, cfg, state_dir=pool_dir)
                 except Exception as e:
@@ -1443,7 +1577,7 @@ class PluginTaskDispatcher(Plugin):
                     # materialise the pool (e.g. OSError on mkdir) must not
                     # abort replay of every other pool — skip this one.
                     log.warning('task_dispatcher: skipping unreplayable pool '
-                                '%s: %s', cfg_path, e)
+                                '%s: %s', pool_dir, e)
                     continue
 
     @staticmethod
@@ -1551,8 +1685,13 @@ class PluginTaskDispatcher(Plugin):
     async def shutdown(self) -> None:
         '''Cancel the housekeeping loop and drop the event tap, then base close.'''
         self._shutting_down = True     # requests answer 410 from here on
-        # anything still coalescing gets its persist and its notification now
+        # anything still coalescing gets its persist and its notification
+        # now, and a failed persist one last try (the retry timer would not
+        # run any more)
         self._flush_rh()
+        self._persist_pending_retries()
+        if self._retry_task is not None:
+            self._retry_task.cancel()
         if self._housekeeping_task is not None \
                 and not self._housekeeping_task.done():
             self._housekeeping_task.cancel()
@@ -1566,6 +1705,9 @@ class PluginTaskDispatcher(Plugin):
             except Exception:
                 pass
             self._untap = None
+        for pools in self._pool_states.values():
+            for ps in pools.values():
+                ps.store.close()
         await super().shutdown()
 
     def _has_absent_pilot(self, ps: 'PoolState') -> bool:
@@ -2224,9 +2366,10 @@ class PluginTaskDispatcher(Plugin):
                     ps, task, f'{_NO_MEMBER_SATISFIES}: {reason}')
 
         def _count(tids, state):
-            return sum(1 for tid in tids
-                       if (ps.tasks.get(tid) is not None
-                           and ps.tasks[tid].state == state))
+            # through the store: a task failed here may be out of memory
+            # already (``task_history``)
+            recs = (ps.get_task(tid) for tid in tids)
+            return sum(1 for r in recs if r is not None and r.state == state)
 
         failed   = _count(live,    TASK_FAILED)
         requeued = _count(touched, TASK_QUEUED)
@@ -2331,7 +2474,7 @@ class PluginTaskDispatcher(Plugin):
         #   DONE            → return cached (crash-recovery)
         #   RUNNING/QUEUED  → attach to existing wait (wrapper reconnect)
         #   FAILED/CANCELED → overwrite, re-execute (retry)
-        existing = pool_state.tasks.get(task_id)
+        existing = self._lookup(pool_state.get_task, task_id)
         if existing is not None:
             if existing.state == TASK_DONE:
                 log.info('[%s] task %s DONE cached; returning without '
@@ -2366,8 +2509,15 @@ class PluginTaskDispatcher(Plugin):
             submitted_at = now,
             arrival_ts   = now,
         )
+        undo = {task_id: pool_state.tasks.get(task_id)}
         pool_state.tasks[task_id] = record
-        pool_state.persist()
+        try:
+            self._persist_ack(pool_state, undo)
+        except HTTPException:
+            prev = undo[task_id]
+            if spooled and (prev is None or prev.is_terminal()):
+                pool_state.drop_spool(task_id)   # no live record owns it
+            raise
 
         self._dispatch_notify('task_status', self._task_dict(record))
 
@@ -2529,12 +2679,17 @@ class PluginTaskDispatcher(Plugin):
             if pool_state is None:       # validated above; mollify the checker
                 continue
             fresh = False
+            # one lookup for the batch: a finished task may be on disk only
+            known = self._lookup(pool_state.get_tasks,
+                                 [str(td['uid']) for td, _ in tds])
+            undo: dict[str, TaskRecord | None] = {}
             for td, req in tds:
                 uid = str(td['uid'])
 
                 # same resubmit semantics as exec-mode submit: DONE is
-                # cached, live attaches, FAILED/CANCELED re-executes
-                existing = pool_state.tasks.get(uid)
+                # cached, live attaches, FAILED/CANCELED re-executes (an
+                # earlier entry of this batch is in memory by now)
+                existing = pool_state.tasks.get(uid) or known.get(uid)
                 if existing is not None and existing.state in (
                         TASK_DONE, TASK_RUNNING, TASK_QUEUED):
                     acks.append({'uid': uid, 'state': existing.state})
@@ -2548,6 +2703,7 @@ class PluginTaskDispatcher(Plugin):
                 # silent no-op riding the wire.  The record gets the
                 # validated block (with any derived 'cores'), not the raw one.
                 td.pop('requirements', None)
+                undo.setdefault(uid, pool_state.tasks.get(uid))
                 pool_state.tasks[uid] = TaskRecord(
                     attempt      = existing.attempt if existing else 0,
                     task_id      = uid,
@@ -2565,7 +2721,10 @@ class PluginTaskDispatcher(Plugin):
                 fresh = True
 
             if fresh:
-                pool_state.persist()          # once per pool, not per task
+                # once per pool, not per task.  A failure is a 503 for the
+                # whole batch; pools before this one are accepted, so a
+                # resubmit of the same uids attaches to them
+                self._persist_ack(pool_state, undo)
                 self._drain_pending(pool_state)
 
         return acks
@@ -2579,7 +2738,7 @@ class PluginTaskDispatcher(Plugin):
         # The session's own pool records first: another client's
         # endpoint-mode task with the same id must not shadow them.
         for ps in self._pool_states.get(sid, {}).values():
-            rec = ps.tasks.get(task_id)
+            rec = self._lookup(ps.get_task, task_id)
             if rec is not None:
                 return self._task_dict(rec)
 
@@ -2619,7 +2778,7 @@ class PluginTaskDispatcher(Plugin):
         decoded.
         '''
         if raw in self._endpoint_mode_tasks or any(
-                raw in ps.tasks
+                self._lookup(ps.get_task, raw) is not None
                 for ps in self._pool_states.get(sid, {}).values()):
             return raw
         return urllib.parse.unquote(raw)
@@ -2632,7 +2791,7 @@ class PluginTaskDispatcher(Plugin):
 
         # pool records first, as in _route_get_task
         for ps in self._pool_states.get(sid, {}).values():
-            rec = ps.tasks.get(task_id)
+            rec = self._lookup(ps.get_task, task_id)
             if rec is not None:
                 return await self._cancel_task(ps, rec)
 
@@ -2825,7 +2984,7 @@ class PluginTaskDispatcher(Plugin):
         # conditional on a record existing: this route has always staged
         # into the pool scratch for *any* id, before any submit, and that
         # is relied upon.
-        rec = pool_state.tasks.get(task_id)
+        rec = self._lookup(pool_state.get_task, task_id)
         self._check_broker_local(pool_state, rec)
 
         # An empty ``cwd`` means the record cannot say where the task will
@@ -2864,7 +3023,7 @@ class PluginTaskDispatcher(Plugin):
         self._check_filename(filename)
 
         for ps in self._pool_states.get(sid, {}).values():
-            rec = ps.tasks.get(task_id)
+            rec = self._lookup(ps.get_task, task_id)
             if rec is None:
                 continue
             self._check_broker_local(ps, rec)
@@ -3410,14 +3569,28 @@ class PluginTaskDispatcher(Plugin):
             # The endpoint outlives the record: no psij cancel kills the
             # tasks it still runs, so stop them there.  A uid still in
             # ``_uid_to_task`` is one rhapsody has not ended -- this also
-            # covers tasks a ``cancel_tasks`` removal already failed.
+            # covers tasks a ``cancel_tasks`` removal already failed, which
+            # may be out of memory by now (``task_history``): they are found
+            # from the mapping, through the store.
             # Finalize (re-queue) first: each cancel yields the loop, and a
             # CANCELED event landing on a still-RUNNING task would end it
             # instead of re-queueing it.  Per task: the rhapsody session is
             # shared.
-            uids = [t.rhapsody_uid for t in pool_state.tasks.values()
-                    if t.pilot_id == record.pid
-                    and t.rhapsody_uid in self._uid_to_task]
+            uids = []
+            here = (pool_state.owning_sid, pool_state.config.name)
+            for uid, (sid, pool, tid) in list(self._uid_to_task.items()):
+                if (sid, pool) != here:
+                    continue
+                try:
+                    t = pool_state.get_task(tid, strict=True)
+                except sqlite3.Error:
+                    # unreadable: cancel it anyway -- a uid that is not
+                    # this pilot's is a no-op in its session
+                    uids.append(uid)
+                    continue
+                if t is not None and t.pilot_id == record.pid \
+                        and t.rhapsody_uid == uid:
+                    uids.append(uid)
             self._mark_pilot_done(pool_state, record, 'endpoint released')
             await self._cancel_rhapsody_tasks(record, uids)
             return
@@ -4229,11 +4402,11 @@ class PluginTaskDispatcher(Plugin):
     #
     # Same trade as plugin_rhapsody's NOTIFY window: up to `_notify_window`
     # seconds of latency buys one WS frame per batch instead of one per
-    # task, and one `state.json` fsync per dirty pool per flush instead of
-    # one per completion -- the dominant latency cost of pool mode.  A
-    # zero window (latency-sensitive broker) flushes on the next loop
-    # iteration, so the completions of one loop pass share a frame; its
-    # ledger persists stay inline.
+    # task, and one `state.db` commit (one fsync) per dirty pool per flush
+    # instead of one per completion -- the dominant latency cost of pool
+    # mode.  A zero window (latency-sensitive broker) flushes on the next
+    # loop iteration, so the completions of one loop pass share a frame;
+    # its ledger persists stay inline.
 
     def _notify_task(self, pool_state: PoolState, task: TaskRecord,
                      child_data: dict | None = None) -> None:
@@ -4278,7 +4451,7 @@ class PluginTaskDispatcher(Plugin):
     def _mark_dirty(self, pool_state: PoolState) -> None:
         '''Coalesce this pool's next ledger persist into the flush window.'''
         if self._notify_window <= 0:
-            pool_state.persist()
+            pool_state.persist()            # never raises: retried
             return
         with self._rh_notify_lock:
             self._dirty_pools.add((pool_state.owning_sid,
@@ -4288,6 +4461,83 @@ class PluginTaskDispatcher(Plugin):
                 self._rh_flush_scheduled = True
         if schedule:
             self._schedule_rh_flush(self._notify_window)
+
+    @staticmethod
+    def _persist_ack(pool_state: PoolState,
+                     undo: dict[str, TaskRecord | None]) -> None:
+        '''Persist before a submit is acknowledged.  On a store error this
+        pool's new records are taken back (*undo* maps each task id to the
+        record it replaced, or ``None``) and the answer is a 503: they are
+        not accepted and will not run.  In a ``submit_rh`` batch the pools
+        before this one were accepted and run; the detail says so, and a
+        resubmit of the same uids attaches to them.'''
+        try:
+            pool_state.persist(strict=True)
+        except Exception as e:
+            for tid, prev in undo.items():
+                if prev is None:
+                    pool_state.tasks.pop(tid, None)
+                else:
+                    pool_state.tasks[tid] = prev
+            raise HTTPException(
+                status_code=503,
+                detail=f'pool {pool_state.config.name!r}: state not '
+                       f'persisted ({e}); its tasks are not accepted -- '
+                       f'tasks of other pools in the same request may '
+                       f'be; resubmit the same uids') from e
+
+    @staticmethod
+    def _lookup(fn, arg):
+        '''Call a strict task lookup; a store read error is a 503 (a miss
+        could re-run a finished task, or 404 a known one).'''
+        try:
+            return fn(arg, strict=True)
+        except sqlite3.Error as e:
+            raise HTTPException(
+                status_code=503,
+                detail=f'pool state not readable ({e}); in a batch, tasks '
+                       f'of other pools may be accepted -- resubmit the '
+                       f'same uids') from e
+
+    def _retry_persist(self, sid: str, name: str) -> None:
+        '''Persist a pool whose persist failed again after
+        :data:`_PERSIST_RETRY_SEC`: an idle pool would otherwise keep its
+        last rows (a task's end) off disk until its next change.  Its own
+        timer, so the notification flush of every other pool keeps its
+        window.  Without a running loop (direct-call tests) the pool's
+        next change retries.'''
+        with self._rh_notify_lock:
+            self._persist_retry.add((sid, name))
+            if self._persist_retry_armed:
+                return
+            self._persist_retry_armed = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            with self._rh_notify_lock:
+                self._persist_retry_armed = False
+            return
+
+        async def _later():
+            try:
+                await asyncio.sleep(_PERSIST_RETRY_SEC)
+            finally:
+                with self._rh_notify_lock:
+                    self._persist_retry_armed = False
+            self._persist_pending_retries()
+        # a strong reference: asyncio keeps tasks only weakly
+        self._retry_task = loop.create_task(_later())
+
+    def _persist_pending_retries(self) -> None:
+        '''Persist every pool whose persist failed (each re-arms the retry
+        on another failure).'''
+        with self._rh_notify_lock:
+            due = list(self._persist_retry)
+            self._persist_retry.clear()
+        for key in due:
+            ps = self._find_pool(*key)
+            if ps is not None:            # torn down meanwhile: done
+                ps.persist()
 
     def _schedule_rh_flush(self, delay: float) -> None:
         '''Arm one delayed flush on the host loop.'''
@@ -4315,7 +4565,7 @@ class PluginTaskDispatcher(Plugin):
         for sid, name in dirty:
             ps = self._find_pool(sid, name)
             if ps is not None:            # a torn-down pool needs no persist
-                ps.persist()
+                ps.persist()              # never raises: retried
 
         if not batch:
             return

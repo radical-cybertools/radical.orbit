@@ -8,11 +8,17 @@ Two record types survive dispatcher restarts:
 - :class:`TaskRecord`  — the dispatcher's view of one dispatched task,
   uniquely keyed by ``task_id``.
 
-Persistence is one ``state.json`` per pool holding the pool config plus the
-pilot and task maps.  It is rewritten atomically (tempfile + ``os.replace``)
-on every mutation; the write is microseconds at this scale.  Recovery is a
-single ``json.load`` — there is no append log, snapshot overlay, or
-compaction.
+Persistence is one SQLite database (``state.db``) per pool, holding the
+pool config, one row per pilot and one row per task.  Every mutation is a
+row-level upsert of the records that changed, in one transaction per
+:meth:`PoolStore.write`; the database is never rewritten whole, so the
+cost of a write does not grow with the pool's history.  Recovery reads the
+config, the pilots and the *live* tasks only; finished tasks stay on disk
+and are read back one at a time for a status query.
+
+An older ``state.json`` (the whole-ledger JSON file this store replaces)
+is imported once when no database exists, and renamed to
+``state.json.migrated``.
 
 State machines
 --------------
@@ -28,14 +34,17 @@ Task:   ``QUEUED → RUNNING → (DONE | FAILED | CANCELED)``
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
 import os
+import sqlite3
 import tempfile
+import threading
 import time
 
-from dataclasses import dataclass, field, asdict
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -203,6 +212,18 @@ class TaskRecord:
     # exec-style task, which runs off ``cmd``/``cwd`` as before.
     task_dict    : dict | None = None
 
+    # Set by every attribute assignment (``__init__`` included) and cleared
+    # once the record is written, so a persist writes only the task rows that
+    # changed without serialising every record to find out.  Not a dataclass
+    # field: it is never persisted, compared, or put on the wire.  The record
+    # fields are only ever *assigned*, never mutated in place.
+    _dirty = True
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        self.__dict__[name] = value
+        if name != '_dirty':
+            self.__dict__['_dirty'] = True
+
     def is_terminal(self) -> bool:
         '''Return whether this task is in a terminal state.'''
         return self.state in TASK_TERMINAL_STATES
@@ -282,8 +303,10 @@ def write_json_atomic(path: str | Path, payload: Any) -> None:
     fd, tmp = tempfile.mkstemp(prefix='.state.', suffix='.tmp',
                                dir=str(path.parent))
     try:
+        # one-shot ``dumps``: ``json.dump`` streams through the pure-Python
+        # encoder, about 3x slower on a large ledger
         with os.fdopen(fd, 'w') as f:
-            json.dump(payload, f, default=str)
+            f.write(json.dumps(payload, default=str))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -336,33 +359,366 @@ def records_to(records: dict[str, Any]) -> dict[str, dict]:
 # Per-pool durable store
 # ---------------------------------------------------------------------------
 
-class PoolStore:
-    '''One ``state.json`` for a pool: config + pilots + tasks.
+DB_NAME     = 'state.db'
+LEGACY_NAME = 'state.json'
 
-    Rewritten atomically on every mutation; recovery is a single
-    ``json.load``.  A single-owner discipline (all reads/writes happen on the
-    plugin's event-loop thread) means no locking is needed.
+_SCHEMA = '''
+CREATE TABLE IF NOT EXISTS meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS pilots (
+    pid         TEXT PRIMARY KEY,
+    state       TEXT NOT NULL,
+    record      TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks (
+    task_id     TEXT PRIMARY KEY,
+    state       TEXT NOT NULL,
+    finished_at REAL,
+    record      TEXT NOT NULL,
+    task_dict   TEXT);
+CREATE INDEX IF NOT EXISTS tasks_by_state ON tasks (state);
+'''
+_SCHEMA_VERSION = '1'
+
+_LIVE_TASK_STATES = (TASK_QUEUED, TASK_RUNNING)
+
+
+def _dumps(obj: Any) -> str:
+    return json.dumps(obj, default=str, separators=(',', ':'))
+
+
+def task_row(rec: 'TaskRecord') -> tuple:
+    '''Return the ``tasks`` row for *rec*: indexed columns + JSON text.
+
+    The opaque ``task_dict`` (a rhapsody task with its cloudpickled body)
+    gets its own column so the record column stays small.
+    '''
+    record = {f.name: getattr(rec, f.name)
+              for f in dataclasses.fields(rec) if f.name != 'task_dict'}
+    td = None if rec.task_dict is None else _dumps(rec.task_dict)
+    return (rec.task_id, rec.state, rec.finished_at, _dumps(record), td)
+
+
+def task_from_row(record: str, task_dict: str | None) -> 'TaskRecord':
+    '''Rebuild a clean (not dirty) :class:`TaskRecord` from its row.'''
+    data = json.loads(record)
+    data['task_dict'] = None if task_dict is None else json.loads(task_dict)
+    rec = record_from_dict(TaskRecord, data)
+    rec._dirty = False
+    return rec
+
+
+def pilot_row(rec: 'PilotRecord') -> tuple:
+    '''Return the ``pilots`` row for *rec*.'''
+    record = {f.name: getattr(rec, f.name) for f in dataclasses.fields(rec)}
+    return (rec.pid, rec.state, _dumps(record))
+
+
+class PoolStore:
+    '''One SQLite database for a pool: config, pilots, tasks.
+
+    Opened with a rollback journal (``journal_mode=DELETE``) and
+    ``synchronous=FULL``: every committed transaction is on disk before
+    :meth:`write` returns, so an acknowledged submit survives a power loss,
+    not only a process crash.  Not WAL: the state root is often a home
+    directory on NFS / GPFS / Lustre, where SQLite's WAL (a shared-memory
+    index) is not supported.  A commit costs about 1.7 ms on a laptop SSD
+    (WAL: 0.9 ms).  Rows written per commit are only the changed ones, so
+    the commit cost is flat in the pool's history.
+
+    Mutations come from the plugin's event-loop thread; a lock still
+    guards the connection, which is opened with ``check_same_thread=False``
+    so a flush from a helper thread cannot trip sqlite's thread check.  The
+    connection is (re)opened on demand, so a write after :meth:`close`
+    (a late flush for a torn-down pool) is harmless.
     '''
 
-    def __init__(self, path: str | Path) -> None:
-        self._path = Path(path)
-        self._path.parent.mkdir(parents=True, exist_ok=True)
+    def __init__(self, state_dir: str | Path) -> None:
+        self._dir  = Path(state_dir)
+        self._dir.mkdir(parents=True, exist_ok=True)
+        self._path = self._dir / DB_NAME
+        self._lock = threading.Lock()
+        self._conn: sqlite3.Connection | None = None
+        self._closed = False
 
     @property
     def path(self) -> Path:
-        '''Return the backing ``state.json`` path.'''
+        '''Return the backing ``state.db`` path.'''
         return self._path
 
-    def load(self) -> dict:
-        '''Return the persisted payload, or ``{}`` when absent/unreadable.'''
-        return read_json(self._path, default={}) or {}
+    # -- connection -------------------------------------------------------
 
-    def save(self, owning_sid: str, config: dict,
-             pilots: dict[str, Any], tasks: dict[str, Any]) -> None:
-        '''Rewrite the pool's ``state.json`` atomically.'''
-        write_json_atomic(self._path, {
-            'owning_sid': owning_sid,
-            'config'    : config,
-            'pilots'    : records_to(pilots),
-            'tasks'     : records_to(tasks),
-        })
+    def _db(self) -> sqlite3.Connection:
+        if self._conn is None:
+            conn = sqlite3.connect(str(self._path), isolation_level=None,
+                                   check_same_thread=False)
+            try:
+                conn.execute('PRAGMA journal_mode=DELETE')
+                conn.execute('PRAGMA synchronous=FULL')
+                conn.executescript(_SCHEMA)
+                conn.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)',
+                             ('schema', _SCHEMA_VERSION))
+            except BaseException:
+                conn.close()        # a retry must not leak a descriptor
+                raise
+            self._conn = conn
+        return self._conn
+
+    def close(self) -> None:
+        '''Close the connection.  A later use (a late flush for a
+        torn-down pool) opens one for that call only.'''
+        with self._lock:
+            self._closed = True
+            self._drop_conn()
+
+    def _drop_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+
+    @contextlib.contextmanager
+    def _using(self):
+        '''Hold the lock and yield the connection; after :meth:`close`,
+        close it again when done, so a late call leaks no descriptor.'''
+        with self._lock:
+            try:
+                yield self._db()
+            except sqlite3.Error:
+                # a broken handle (a stale NFS handle, a replaced file)
+                # must not fail every retry: the next call opens anew
+                self._drop_conn()
+                raise
+            finally:
+                if self._closed:
+                    self._drop_conn()
+
+    # -- replay probe -----------------------------------------------------
+
+    @staticmethod
+    def read_header(state_dir: str | Path) -> dict | None:
+        '''Return ``{'owning_sid', 'config'}`` of the pool stored in
+        *state_dir* (database, else -- none, or one whose import never
+        committed -- a legacy ``state.json``), or ``None``.
+
+        Neither creates a database nor migrates; an interrupted commit's
+        journal is rolled back, as any open of the store would.
+        '''
+        state_dir = Path(state_dir)
+        db = state_dir / DB_NAME
+        if db.is_file():
+            try:
+                # read-write, on the existing file only: a commit cut short
+                # leaves a hot journal, which a read-only connection cannot
+                # roll back (and the probe would skip the pool)
+                conn = sqlite3.connect(str(db))
+                try:
+                    rows = dict(conn.execute(
+                        "SELECT key, value FROM meta "
+                        "WHERE key IN ('owning_sid', 'config')"))
+                finally:
+                    conn.close()
+                if 'config' in rows:
+                    return {'owning_sid': json.loads(
+                                rows.get('owning_sid', '""')),
+                            'config'    : json.loads(rows['config'])}
+            except (sqlite3.Error, ValueError) as e:
+                # an import cut short before its schema commit: the legacy
+                # file is still the pool's state
+                if (state_dir / LEGACY_NAME).is_file():
+                    log.warning('task_dispatcher: unreadable state %s: %s; '
+                                'reading %s', db, e, LEGACY_NAME)
+                elif isinstance(e, sqlite3.OperationalError):
+                    raise           # locked, I/O: not 'no pool here'
+                else:
+                    log.warning('task_dispatcher: unreadable state %s: %s',
+                                db, e)
+                    return None
+        payload = read_json(state_dir / LEGACY_NAME, default=None)
+        if not isinstance(payload, dict) or 'config' not in payload:
+            return None
+        return payload
+
+    # -- load -------------------------------------------------------------
+
+    def load(self) -> dict:
+        '''Return ``{'owning_sid', 'config', 'pilots', 'tasks'}``.
+
+        ``pilots`` and ``tasks`` are ``{id: record}`` maps of clean
+        records; ``tasks`` holds the live (QUEUED/RUNNING) ones only.  A
+        legacy ``state.json`` is imported first when there is no database.
+        '''
+        # Not "no database yet": an import killed before its one commit
+        # leaves a database without a config row, and is simply redone.
+        legacy = self._dir / LEGACY_NAME
+        try:
+            if legacy.is_file():
+                if not self._has_config():
+                    self._migrate(legacy)
+                else:
+                    # imported, but the rename after the commit was cut
+                    # short: the file is stale, set it aside now
+                    os.replace(legacy,
+                               legacy.with_name(LEGACY_NAME + '.migrated'))
+            try:
+                return self._load()
+            except (ValueError, TypeError) as e:
+                # a row that does not decode: damage too (a legacy file
+                # that does not import is not, and is raised as it is)
+                return self._recover(e, legacy)
+            finally:
+                # a dormant (replayed) pool holds no descriptor; the first
+                # write opens the connection again
+                with self._lock:
+                    self._drop_conn()
+        except sqlite3.DatabaseError as e:
+            # A damaged file ('not a database', 'malformed': the base class
+            # itself) must not keep the pool from ever being declared
+            # again: set it aside and start empty, as an unreadable
+            # state.json did.  Anything else -- locked, I/O, read-only
+            # (OperationalError), bad legacy data (IntegrityError) -- is
+            # not damage, and the good file stays where it is.
+            if type(e) is not sqlite3.DatabaseError:
+                raise
+            return self._recover(e, legacy)
+
+    def _recover(self, err: Exception, legacy: Path) -> dict:
+        '''Set a damaged store aside and load from scratch (or from the
+        legacy file beside it).'''
+        self._set_aside(err)
+        if legacy.is_file():           # the legacy ledger still holds it
+            self._migrate(legacy)
+        return self._load()
+
+    def _set_aside(self, err: Exception) -> None:
+        '''Move a damaged ``state.db`` (and its journal) out of the way.'''
+        with self._lock:
+            self._drop_conn()
+        stamp = time.strftime('%Y%m%d-%H%M%S') + f'-{time.time_ns() % 10**9}'
+        for name in (DB_NAME, DB_NAME + '-journal'):
+            src = self._dir / name
+            if src.exists():
+                os.replace(src, self._dir / f'{name}.corrupt-{stamp}')
+        log.error('task_dispatcher: damaged pool state %s (%s): set aside '
+                  'as %s.corrupt-%s; the pool starts empty',
+                  self._path, err, DB_NAME, stamp)
+
+    def _load(self) -> dict:
+        with self._using() as db:
+            meta = dict(db.execute('SELECT key, value FROM meta'))
+            pilots = {}
+            for (record,) in db.execute('SELECT record FROM pilots'):
+                rec = record_from_dict(PilotRecord, json.loads(record))
+                pilots[rec.pid] = rec
+            tasks = {}
+            for record, td in db.execute(
+                    'SELECT record, task_dict FROM tasks '
+                    'WHERE state IN (?, ?)', _LIVE_TASK_STATES):
+                rec = task_from_row(record, td)
+                tasks[rec.task_id] = rec
+        return {
+            'owning_sid': json.loads(meta.get('owning_sid', '""')),
+            'config'    : json.loads(meta['config']) if 'config' in meta
+                          else None,
+            'pilots'    : pilots,
+            'tasks'     : tasks,
+        }
+
+    def _has_config(self) -> bool:
+        '''Whether the database exists and holds a pool config.'''
+        if not self._path.is_file():
+            return False
+        with self._using() as db:
+            row = db.execute(
+                "SELECT 1 FROM meta WHERE key = 'config'").fetchone()
+        return row is not None
+
+    def _migrate(self, legacy: Path) -> None:
+        '''Import a legacy ``state.json`` once, then rename it aside.'''
+        payload = read_json(legacy, default=None)
+        if not isinstance(payload, dict):
+            return
+        pilots = records_from(payload.get('pilots'), PilotRecord)
+        tasks  = records_from(payload.get('tasks'),  TaskRecord)
+        meta = {'owning_sid': payload.get('owning_sid', '')}
+        if 'config' in payload:
+            meta['config'] = payload['config']
+        self.write(meta=meta, pilots=pilots.values(), tasks=tasks.values())
+        target = legacy.with_name(LEGACY_NAME + '.migrated')
+        os.replace(legacy, target)
+        log.info('task_dispatcher: imported %s (%d pilots, %d tasks) into '
+                 '%s; kept the old file as %s', legacy, len(pilots),
+                 len(tasks), self._path.name, target.name)
+
+    # -- write ------------------------------------------------------------
+
+    def write(self, meta: dict | None = None,
+              pilots: Iterable[PilotRecord] = (),
+              tasks: Iterable[TaskRecord] = ()) -> int:
+        '''Upsert *meta* keys, *pilots* and *tasks* in one transaction.
+
+        Returns the number of rows written.
+        '''
+        meta_rows  = [(k, _dumps(v)) for k, v in (meta or {}).items()]
+        pilot_rows = [pilot_row(p) for p in pilots]
+        task_rows  = [task_row(t) for t in tasks]
+        n = len(meta_rows) + len(pilot_rows) + len(task_rows)
+        if not n:
+            return 0
+        with self._using() as db:
+            db.execute('BEGIN IMMEDIATE')
+            try:
+                if meta_rows:
+                    db.executemany(
+                        'INSERT OR REPLACE INTO meta VALUES (?, ?)',
+                        meta_rows)
+                if pilot_rows:
+                    db.executemany(
+                        'INSERT OR REPLACE INTO pilots VALUES (?, ?, ?)',
+                        pilot_rows)
+                if task_rows:
+                    db.executemany(
+                        'INSERT OR REPLACE INTO tasks VALUES (?, ?, ?, ?, ?)',
+                        task_rows)
+                db.execute('COMMIT')
+            except BaseException:
+                # sqlite may have rolled back already (disk full, I/O
+                # error): a second ROLLBACK would mask the cause
+                if db.in_transaction:
+                    db.execute('ROLLBACK')
+                raise
+        return n
+
+    # -- point reads ------------------------------------------------------
+
+    def load_task(self, task_id: str) -> TaskRecord | None:
+        '''Return one task's record from the database, or ``None``.'''
+        with self._using() as db:
+            row = db.execute(
+                'SELECT record, task_dict FROM tasks WHERE task_id = ?',
+                (task_id,)).fetchone()
+        return None if row is None else task_from_row(*row)
+
+    def load_tasks(self, task_ids: Iterable[str]) -> dict[str, TaskRecord]:
+        '''Return the stored records of *task_ids* (those that exist), in
+        one query per 500 ids: a submit batch is checked at once.'''
+        ids, out = list(task_ids), {}
+        with self._using() as db:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                marks = ','.join('?' * len(chunk))
+                for record, td in db.execute(
+                        f'SELECT record, task_dict FROM tasks '
+                        f'WHERE task_id IN ({marks})', chunk):
+                    rec = task_from_row(record, td)
+                    out[rec.task_id] = rec
+        return out
+
+    def count(self, table: str) -> int:
+        '''Return the number of rows in *table* (``pilots`` / ``tasks``).'''
+        if table not in ('pilots', 'tasks'):
+            raise ValueError(table)
+        with self._using() as db:
+            return db.execute(
+                f'SELECT COUNT(*) FROM {table}').fetchone()[0]

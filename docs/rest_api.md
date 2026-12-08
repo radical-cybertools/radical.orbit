@@ -301,6 +301,33 @@ session already owns.  Note the parser rejects an empty `pools` list, so a
 re-registration must carry the **full** list of the session's pools.
 Re-declaring a pool does **not** merge members; use the member routes.
 
+### Pool persistence and `task_history`
+
+Each pool keeps its state in one SQLite database,
+`<state_root>/<sid>/<pool>__<endpoint>/state.db` (rollback journal, not
+WAL, so it also works on a network home directory; `synchronous=FULL`: an
+acknowledged submit is on disk before the response, at about 1.7 ms per
+commit on a laptop SSD).  The state root needs working POSIX file locks
+(on Lustre: a `flock` mount).  Every change is a row-level update;
+the database is never rewritten whole, so the cost of a submit or a
+completion does not grow with the pool's history.  After a broker restart
+the pilots and the live (`QUEUED`/`RUNNING`) tasks are recovered.
+
+`task_history` (pool-level, both declaration shapes; default `1000`,
+`>= 0`) is how many finished tasks the dispatcher keeps in memory per
+pool; older ones are dropped from memory once written to the database.
+`GET task/{sid}/{task_id}` (and a resubmit of a `DONE` task) still answers
+for a dropped task, from the database.  The verbose pool summary's
+`recent_tasks` lists in-memory tasks only.
+
+```json
+{"name": "twin", "task_history": 1000, "...": "..."}
+```
+
+A `state.json` left by an older broker is imported into `state.db` once,
+on the first start that finds no database, and kept as
+`state.json.migrated`.
+
 ### Pools are capability classes
 
 A pool is a capability class, not a site.  A **legacy** declaration names

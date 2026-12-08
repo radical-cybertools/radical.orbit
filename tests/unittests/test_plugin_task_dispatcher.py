@@ -17,6 +17,7 @@ broker or WebSocket is required.
 
 import asyncio
 import base64
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -5295,8 +5296,13 @@ class TestAttemptUids:
         plugin, ps, pilot, task = self._running(tmp_path)   # uid 't.1'
         task.attempt = 0
         ps.persist()
-        path = ps.state_dir / 'state.json'
-        path.write_text(path.read_text().replace('"attempt"', '"gone"'))
+        ps.store.close()
+        # a record written before ``attempt`` existed
+        conn = sqlite3.connect(str(ps.store.path))
+        conn.execute("UPDATE tasks SET record = "
+                     "replace(record, '\"attempt\"', '\"gone\"')")
+        conn.commit()
+        conn.close()
         _, plugin2 = _make_plugin(tmp_path)
         t2 = _pool(plugin2, 'A', 'fed').tasks['t.1']
         assert t2.attempt == 0
