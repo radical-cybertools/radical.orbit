@@ -3952,8 +3952,10 @@ class PluginTaskDispatcher(Plugin):
         }
         if verbose:
             summary['pilots'] = [self._pilot_dict(p) for p in live]
+            # without ``cmd``: a function task's command carries its
+            # pickled payload, and 50 of them overran the frame cap
             summary['recent_tasks'] = [
-                self._task_dict(t)
+                {**self._task_dict(t), 'cmd': None}
                 for t in sorted(ps.tasks.values(),
                                 key=lambda t: t.arrival_ts,
                                 reverse=True)[:50]
