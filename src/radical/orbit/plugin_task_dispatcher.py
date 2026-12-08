@@ -629,11 +629,11 @@ class PoolState:
                  scratch_base: Path,
                  plugin: 'PluginTaskDispatcher',
                  owning_sid: str = '') -> None:
-        self.config       = config
-        self.state_dir    = state_dir
-        self.scratch_base = scratch_base
-        self.owning_sid   = owning_sid
-        self._plugin      = plugin
+        self.config           = config
+        self.state_dir        = state_dir
+        self.scratch_base     = scratch_base
+        self.owning_sid       = owning_sid
+        self._plugin          = plugin
         self._persist_failing = False   # a failure streak: logged once
 
         state_dir.mkdir(parents=True, exist_ok=True)
