@@ -2938,18 +2938,21 @@ class TestPoolDetailSize:
     # Far below the 4 MiB frame cap: the reply also carries pilots.
     BOUND = 256 * 1024
 
-    def _fill(self, ps, sid, n=200, payload=120 * 1024, pool='cpu'):
-        blob = 'x' * payload
-        now  = time.time()
+    def _fill(self, ps, sid, n=60, payload=120 * 1024, pool='cpu'):
+        # one set of large strings shared by every task: the view must
+        # stay small however large they are, not the test's heap
+        blob  = 'x' * payload
+        error = 'E' * payload
+        fn    = f'cloudpickle::{blob}'
+        now   = time.time()
         for i in range(n):
             ps.tasks[f't.{i}'] = TaskRecord(
                 task_id=f't.{i}', pool=pool, owning_sid=sid,
-                cmd=['python', '-c', blob], cwd='/s' + blob,
+                cmd=['python', '-c', blob], cwd=blob,
                 inputs=[blob], outputs=[blob], spooled=[blob],
                 requirements={'x': blob},
-                state=TASK_FAILED, arrival_ts=now + i,
-                error='E' * payload,
-                task_dict={'uid': f't.{i}', 'function': f'cloudpickle::{blob}'})
+                state=TASK_FAILED, arrival_ts=now + i, error=error,
+                task_dict={'uid': f't.{i}', 'function': fn})
 
     def test_detail_reply_is_bounded(self, tmp_path):
         _, plugin = _make_plugin(tmp_path)
@@ -2963,7 +2966,7 @@ class TestPoolDetailSize:
         assert len(r.content) < self.BOUND, len(r.content)
         recent = r.json()['recent_tasks']
         assert len(recent) == 50
-        assert recent[0]['task_id'] == 't.199'      # newest first
+        assert recent[0]['task_id'] == 't.59'       # newest first
         assert recent[0]['state']   == TASK_FAILED
         for key in ('task_dict', 'cmd', 'cwd', 'inputs', 'outputs',
                     'spooled', 'requirements'):
@@ -3012,6 +3015,7 @@ class TestPoolDetailSize:
         assert r.status_code == 200, r.text
         by_id = {t['task_id']: t for t in r.json()['recent_tasks']}
         assert by_id['t.0']['error'] == '42'
+        assert by_id['t.1']['error'].startswith('{"msg": "xxx')   # JSON
         assert len(by_id['t.1']['error']) == 1024
         assert by_id['t.1']['error_truncated'] is True
 

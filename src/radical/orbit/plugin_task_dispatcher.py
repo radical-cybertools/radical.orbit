@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import concurrent.futures
 import logging
 import math
@@ -4432,8 +4433,11 @@ class PluginTaskDispatcher(Plugin):
         ``error_truncated``); ``task/{sid}/{task_id}`` has the full record.
         '''
         view  = {k: getattr(task, k) for k in _TASK_SUMMARY_FIELDS}
-        # the child's frame decides the type: not always a string
-        error = None if task.error is None else str(task.error)
+        # the child's frame decides the type: a non-string is rendered as
+        # JSON, so the (cut) text stays machine-readable
+        error = task.error
+        if error is not None and not isinstance(error, str):
+            error = json.dumps(error, default=str)
         cut   = bool(error) and len(error) > TASK_ERROR_VIEW_MAX
         view['error']           = error[:TASK_ERROR_VIEW_MAX] if cut else error
         view['error_truncated'] = cut
