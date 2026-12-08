@@ -473,13 +473,11 @@ rewritten.
   non-shared members` as soon as any member declares `shared_fs: false`.
 - Rhapsody-dialect tasks are excluded: their task dict is forwarded
   verbatim and never rewritten, so the dispatcher assigns no cwd.  An
-  executable dialect task in a class pool must carry a `cwd` (top-level or
-  in `task_backend_specific_kwargs`; else `400 rhapsody-dialect executable
-  tasks must carry an explicit 'cwd' ...`): without one it would run in a
-  different directory on each member.  Other dialect tasks (function,
-  prompt) are accepted without one, as in a single-member pool; they run in
-  the chosen member's session directory, so they should use absolute
-  paths.
+  executable dialect task in a class pool must carry a top-level `cwd`
+  (else `400 rhapsody-dialect executable tasks must carry an explicit
+  'cwd' ...`).  Other dialect tasks (function, prompt) are accepted
+  without one, as in a single-member pool; they run in the child
+  endpoint's working directory, so they should use absolute paths.
 
 ### `inputs_b64`: task inputs that travel with the submit
 
