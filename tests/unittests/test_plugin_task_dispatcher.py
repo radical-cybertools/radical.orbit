@@ -2972,7 +2972,7 @@ class TestClassPoolSummary:
         self._remove(plugin, client, sid)
         self._add(plugin, client, sid, joined_at=2000.0)
         assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
-        assert ps.pilot_history('m_x') == []
+        assert len(ps.pilot_history('m_x')) == 1      # listed, not charged
         s = plugin._summarize_pool(ps, verbose=True)
         assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
 
@@ -2985,29 +2985,47 @@ class TestClassPoolSummary:
         self._add(plugin, client, sid, joined_at=1000.0)
         assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
 
-    def test_unstamped_pilots_count_for_every_join(self, tmp_path):
-        """A record from before the stamp is charged, as it always was."""
+    def test_old_unstamped_pilots_are_not_charged_to_a_new_join(
+            self, tmp_path):
+        """Pilots from before the stamp, finished, of a member that left
+        and joined again (the ATOMIC dry run after an upgrade)."""
         plugin, client, sid, ps = self._joined(tmp_path, joined_at=2000.0)
         self._done_pilot(ps, sid, joined_at=None)
-        assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
+        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
+        # the member's figures still list it
+        assert len(ps.pilot_history('m_x')) == 1
 
-    def test_a_stamp_is_added_in_place_but_not_changed(self, tmp_path):
-        """A member declared without a stamp takes one in place (an upgraded
-        federation's replay); a different stamp is a new membership and
-        must go through a removal."""
+    def test_an_unstamped_member_is_charged_every_pilot(self, tmp_path):
         plugin, client, sid, ps = self._joined(tmp_path, joined_at=None)
         self._done_pilot(ps, sid, joined_at=None)
+        self._done_pilot(ps, sid, pid='p.2', joined_at=1000.0)
+        assert ps.member_budget_left('m_x') == pytest.approx(-1.0, abs=0.01)
+
+    def test_a_stamp_added_in_place_stamps_the_unstamped_pilots(
+            self, tmp_path):
+        """An upgraded federation's replay: the member's existing pilots
+        belong to that membership and keep counting."""
+        plugin, client, sid, ps = self._joined(tmp_path, joined_at=None)
+        old = self._done_pilot(ps, sid, joined_at=None)
         out = self._add(plugin, client, sid, joined_at=1000.0)
         assert out['updated'] is True
-        assert ps.member('m_x').joined_at == 1000.0
-        # the unstamped pilot keeps counting
+        assert old.member_joined_at == 1000.0
         assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
+        # an identical re-POST, and one without the stamp, are no-ops
         assert self._add(plugin, client, sid,
                          joined_at=1000.0)['updated'] is False
-        r = client.post(f'{plugin.namespace}/pool/{sid}/fed/members',
-                        json=_member('m_x', budget={'node_hours': 1.0},
-                                     joined_at=2000.0))
-        assert r.status_code == 409
+        assert self._add(plugin, client, sid,
+                         joined_at=None)['updated'] is False
+        assert ps.member('m_x').joined_at == 1000.0
+
+    def test_a_new_stamp_in_place_is_a_new_join(self, tmp_path):
+        """A re-join whose earlier leave never reached the dispatcher."""
+        plugin, client, sid, ps = self._joined(tmp_path)
+        self._done_pilot(ps, sid, joined_at=1000.0)
+        out = self._add(plugin, client, sid, joined_at=2000.0)
+        assert out['updated'] is True
+        assert ps.member('m_x').joined_at == 2000.0
+        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
 
     def test_a_new_pilot_is_stamped_with_its_join(self, tmp_path):
         plugin, client, sid, ps = self._joined(tmp_path, pilot='endpoint')
@@ -3016,19 +3034,24 @@ class TestClassPoolSummary:
             pid = plugin._submit_pilot(ps, None, member_id='m_x')
         assert ps.pilots[pid].member_joined_at == 1000.0
 
-    def test_an_old_joins_live_pilot_is_not_charged_to_the_new_one(
+    def test_an_old_joins_live_pilot_is_charged_to_the_new_one(
             self, tmp_path):
-        """Budget only: the old join's pilot, still live while its cancel
-        runs, is not charged to the new join, and stays the member's for
-        liveness and adoption as before."""
+        """A live pilot serves the membership now (adoption reuses it),
+        whatever join started it; once finished, it no longer counts."""
         plugin, client, sid, ps = self._joined(tmp_path)
         old = self._done_pilot(ps, sid, joined_at=1000.0)
         old.state, old.finished_at = PILOT_ACTIVE, None
         self._remove(plugin, client, sid)
         old.state, old.finished_at = PILOT_ACTIVE, None   # cancel pending
         self._add(plugin, client, sid, joined_at=2000.0)
-        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
         assert ps.live_pilots_for('m_x') == [old]
+        assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
+        old.state, old.finished_at = PILOT_DONE, time.time()
+        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
+        s = plugin._summarize_pool(ps, verbose=True)
+        m = next(x for x in s['members'] if x['member_id'] == 'm_x')
+        assert [p['pid'] for p in m['pilot_history']] == [old.pid]
+        assert m['node_hours_used'] == pytest.approx(0.0, abs=0.01)
 
 
 class TestPilotFailureIsVisible:

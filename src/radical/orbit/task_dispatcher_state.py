@@ -127,9 +127,9 @@ class PilotRecord:
     # between its child endpoint name being pre-bound and psij answering.
     adopted            : bool        = False
     # The ``joined_at`` of the membership this pilot was started for
-    # (``PoolMember.joined_at``): a member's budget is charged only for the
-    # pilots of its current join.  ``None``: unstamped (no stamp declared, or
-    # a record from before the field), charged to every join of the member.
+    # (``PoolMember.joined_at``): once finished, it is charged to that
+    # join's budget only (see ``PoolState.charged_pilots``).  ``None``:
+    # unstamped (no stamp declared, or a record from before the field).
     member_joined_at   : float | None = None
 
     def lag(self) -> float | None:

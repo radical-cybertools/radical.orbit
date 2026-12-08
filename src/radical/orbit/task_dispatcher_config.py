@@ -143,12 +143,13 @@ class PoolMember:
 
     ``joined_at`` identifies the membership: the epoch of the join that
     declared it (the federation sends its resource's join time).  The
-    member's node-hour ``budget`` is that join's, so it is charged only for
-    the pilots stamped with the same ``joined_at`` (and for unstamped ones,
-    which predate the stamp).  A re-attach of the same membership re-sends
-    the same value; ``None`` (a member declared without one) charges every
-    pilot of the member, as before.  Budget accounting only: liveness,
-    adoption and pilot bounds see every pilot of the member.
+    member's node-hour ``budget`` is that join's: it is charged for the
+    member's live pilots and for the finished ones stamped with the same
+    ``joined_at`` (``PoolState.charged_pilots``).  A re-attach of the same
+    membership re-sends the same value; ``None`` (a member declared without
+    one) charges every pilot of the member, as before.  Budget accounting
+    only: liveness, adoption and pilot bounds see every pilot of the
+    member.
     '''
     member_id     : str                     # unique within the pool; MEMBER_RE
     endpoint_name : str                     # required — no auto-pick for members

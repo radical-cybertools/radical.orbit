@@ -690,43 +690,42 @@ class PoolState:
         '''
         return [p for p in self.live_pilots() if p.member_id == mid]
 
-    def of_current_join(self, pilot: PilotRecord) -> bool:
-        '''Whether *pilot* is charged to its member's current budget.
-
-        A member's budget is the one declared with its current join
-        (``PoolMember.joined_at``), so a pilot is charged to it only when
-        stamped with that join -- or when either side carries no stamp (a
-        member declared without one, a record from before the stamp).  A
-        pilot whose member is not declared is charged to nobody.  Budget
-        accounting only: liveness, adoption and pilot bounds still see
-        every pilot of the member.
-        '''
-        member = self.member(pilot.member_id)
-        if member is None:
-            return False
-        return member.joined_at is None or pilot.member_joined_at is None \
-            or pilot.member_joined_at == member.joined_at
-
     def pilot_history(self, mid: str | None = None) -> list[PilotRecord]:
         '''Return this pool's pilot records, oldest first.
 
-        With *mid*, only the pilots charged to that member's current budget
-        (:meth:`of_current_join`).  Without it, **all** of them — including
-        pilots whose member has since been removed, which
+        With *mid*, only that member's pilots.  Without it, **all** of
+        them — including pilots whose member has since been removed, which
         is why the pool total is reported separately rather than summed
         from the member figures.
         '''
         pilots = self.pilots.values() if mid is None \
-            else [p for p in self.pilots.values()
-                  if p.member_id == mid and self.of_current_join(p)]
+            else [p for p in self.pilots.values() if p.member_id == mid]
         return sorted(pilots, key=lambda p: p.submitted_at)
+
+    def charged_pilots(self, mid: str) -> list[PilotRecord]:
+        '''Return the pilots charged to the member's current budget.
+
+        The budget is the one declared with the member's current join
+        (``PoolMember.joined_at``).  Charged: every live pilot of the
+        member (it serves the membership now, whatever join started it),
+        and every finished one stamped with the current join.  A finished
+        pilot of an earlier join -- or unstamped, from before the stamp --
+        is not, unless the member itself carries no stamp: then every
+        pilot is charged, as before.
+        '''
+        member = self.member(mid)
+        mine   = self.pilot_history(mid)
+        if member is None or member.joined_at is None:
+            return mine
+        return [p for p in mine if not p.is_terminal()
+                or p.member_joined_at == member.joined_at]
 
     def member_budget_left(self, mid: str,
                            now: float | None = None) -> float | None:
         '''Return the member's remaining node-hours, or ``None`` if unbounded.
 
-        Consumption counts every pilot of the member's current membership,
-        live included: a re-join starts from the budget it declares.
+        Consumption counts the pilots of :meth:`charged_pilots`: a re-join
+        starts from the budget it declares.
         '''
         member = self.member(mid)
         if member is None:
@@ -734,7 +733,7 @@ class PoolState:
         total = (member.budget or {}).get('node_hours')
         if not total:
             return None
-        return total - node_hours(self.pilot_history(mid), now=now)
+        return total - node_hours(self.charged_pilots(mid), now=now)
 
     def size_of(self, pilot: PilotRecord) -> PilotSize:
         '''Return the pilot's submit-time shape (backfilled at load).
@@ -2025,7 +2024,7 @@ class PluginTaskDispatcher(Plugin):
         Body is one member declaration.  An **identical** re-POST is a
         ``200 {"created": false}`` no-op, which is what makes the
         federation's restart replay idempotent; one that differs **only** in
-        ``pilot`` updates it in place and answers
+        ``pilot`` and/or ``joined_at`` updates it in place and answers
         ``200 {"created": false, "updated": true}``; any other difference is
         a 409.  There is no other partial update: a member is replaced by
         removing and re-adding it.
@@ -2041,10 +2040,12 @@ class PluginTaskDispatcher(Plugin):
         has already forced the new declaration's bounds to 1/1 before the
         comparison, so whatever bounds it declared never differ.
 
-        ``joined_at`` may be *added* in place to a member declared without
-        one (a federation upgraded to send it re-POSTs its members on
-        restart); the member's unstamped pilots keep counting.  A different
-        stamp is a new membership: remove the member first.
+        ``joined_at`` names the membership.  A new value replaces it in
+        place: a re-join whose earlier leave never reached this dispatcher,
+        whose old finished pilots then stop counting against the budget.
+        Added to a member declared without one (an upgraded federation's
+        replay), it also stamps the member's unstamped pilots, which belong
+        to that membership.  A re-POST without it keeps the stamp.
 
         No pilot is submitted here — the next housekeeping tick applies
         the new member's ``min_pilots`` floor.  A member switched to
@@ -2071,10 +2072,11 @@ class PluginTaskDispatcher(Plugin):
         existing = ps.config.members.get(member.member_id)
         created  = existing is None
         if not created:
-            stamp = existing.joined_at if existing.joined_at is not None \
-                else member.joined_at
+            if member.joined_at is None:        # a re-POST without it
+                member = replace(member, joined_at=existing.joined_at)
             if self._member_fingerprint(
-                    replace(existing, pilot=member.pilot, joined_at=stamp)) \
+                    replace(existing, pilot=member.pilot,
+                            joined_at=member.joined_at)) \
                     != self._member_fingerprint(member):
                 raise HTTPException(
                     status_code=409,
@@ -2088,8 +2090,14 @@ class PluginTaskDispatcher(Plugin):
                         'created': False,
                         'updated': False}
 
-        # a new member, or only ``pilot`` differs / a stamp is added: the new
+        # a new member, or only ``pilot`` / ``joined_at`` differ: the new
         # one holds from the next tick on
+        if not created and existing.joined_at is None \
+                and member.joined_at is not None:
+            for p in ps.pilots.values():
+                if p.member_id == member.member_id \
+                        and p.member_joined_at is None:
+                    p.member_joined_at = member.joined_at
         ps.config.members[member.member_id] = member
         ps.config.reproject()
         ps.persist()
@@ -4558,7 +4566,7 @@ class PluginTaskDispatcher(Plugin):
         '''
         mine    = ps.live_pilots_for(m.member_id)
         history = ps.pilot_history(m.member_id)
-        used    = node_hours(history, now=now)
+        used    = node_hours(ps.charged_pilots(m.member_id), now=now)
         health  = ps.policy.member_health(m.member_id)
         left    = [max(0.0, p.walltime_deadline - now) for p in mine
                    if p.walltime_deadline]
