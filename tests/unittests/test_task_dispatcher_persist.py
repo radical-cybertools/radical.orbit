@@ -216,6 +216,40 @@ class TestMigration:
         header = PoolStore.read_header(state_dir)
         assert header is not None and header['config'] == {'name': 'cpu'}
 
+    def test_a_damaged_database_is_set_aside(self, tmp_path):
+        """The pool must stay declarable: the bad file is moved aside and
+        the store starts empty."""
+        state_dir = tmp_path / 'pool'
+        state_dir.mkdir()
+        (state_dir / 'state.db').write_bytes(b'not a database' * 100)
+        store = PoolStore(state_dir)
+        payload = store.load()
+        assert payload['config'] is None and payload['pilots'] == {}
+        aside = [p.name for p in state_dir.iterdir()
+                 if p.name.startswith('state.db.corrupt-')]
+        assert len(aside) == 1
+        store.write(meta={'config': {'name': 'cpu'}})
+        assert PoolStore(state_dir).load()['config'] == {'name': 'cpu'}
+
+    def test_a_late_write_after_close_keeps_no_connection(self, tmp_path):
+        store = PoolStore(tmp_path / 'pool')
+        store.write(tasks=[_task('t.1', TASK_QUEUED)])
+        store.close()
+        store.write(tasks=[_task('t.2', TASK_QUEUED)])   # a late flush
+        assert store._conn is None
+        assert store.count('tasks') == 2
+        assert store._conn is None
+
+    def test_a_batch_lookup_reads_memory_then_the_store(self, tmp_path):
+        plugin = _make_plugin(tmp_path)
+        ps = plugin._materialise_pool(_SID, _cfg(task_history=0))
+        ps.tasks['t.old'] = _task('t.old', TASK_DONE, finished_at=1.0)
+        ps.persist()
+        ps.tasks['t.live'] = _task('t.live', TASK_QUEUED)
+        found = ps.get_tasks(['t.old', 't.live', 't.new'])
+        assert set(found) == {'t.old', 't.live'}
+        assert found['t.live'] is ps.tasks['t.live']
+
     def test_a_pool_dir_with_uri_characters_is_read(self, tmp_path):
         state_dir = tmp_path / 'gpu#1?x%41__ep'
         store = PoolStore(state_dir)

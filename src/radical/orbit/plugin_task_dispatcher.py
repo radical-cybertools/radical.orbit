@@ -781,6 +781,16 @@ class PoolState:
             rec = self.store.load_task(task_id)
         return rec
 
+    def get_tasks(self, task_ids: list[str]) -> dict[str, TaskRecord]:
+        '''Return the records of *task_ids* that exist, as :meth:`get_task`
+        would, with one database query for all the misses.'''
+        out    = {tid: self.tasks[tid] for tid in task_ids
+                  if tid in self.tasks}
+        missed = [tid for tid in task_ids if tid not in out]
+        if missed:
+            out.update(self.store.load_tasks(missed))
+        return out
+
     def persist(self) -> int:
         '''Write what changed since the last persist, in one transaction.
 
@@ -1473,7 +1483,6 @@ class PluginTaskDispatcher(Plugin):
                 continue
             sid = sid_dir.name
             for pool_dir in sorted(sid_dir.iterdir()):
-                cfg_path = pool_dir
                 if not pool_dir.is_dir():
                     continue
                 payload = PoolStore.read_header(pool_dir)
@@ -1488,7 +1497,7 @@ class PluginTaskDispatcher(Plugin):
                     # materialise the pool (e.g. OSError on mkdir) must not
                     # abort replay of every other pool — skip this one.
                     log.warning('task_dispatcher: skipping unreplayable pool '
-                                '%s: %s', cfg_path, e)
+                                '%s: %s', pool_dir, e)
                     continue
 
     @staticmethod
@@ -2555,12 +2564,15 @@ class PluginTaskDispatcher(Plugin):
             if pool_state is None:       # validated above; mollify the checker
                 continue
             fresh = False
+            # one lookup for the batch: a finished task may be on disk only
+            known = pool_state.get_tasks([str(td['uid']) for td, _ in tds])
             for td, req in tds:
                 uid = str(td['uid'])
 
                 # same resubmit semantics as exec-mode submit: DONE is
-                # cached, live attaches, FAILED/CANCELED re-executes
-                existing = pool_state.get_task(uid)
+                # cached, live attaches, FAILED/CANCELED re-executes (an
+                # earlier entry of this batch is in memory by now)
+                existing = pool_state.tasks.get(uid) or known.get(uid)
                 if existing is not None and existing.state in (
                         TASK_DONE, TASK_RUNNING, TASK_QUEUED):
                     acks.append({'uid': uid, 'state': existing.state})
@@ -4349,7 +4361,14 @@ class PluginTaskDispatcher(Plugin):
         for sid, name in dirty:
             ps = self._find_pool(sid, name)
             if ps is not None:            # a torn-down pool needs no persist
-                ps.persist()
+                try:
+                    ps.persist()
+                except Exception:
+                    # one pool's store (locked, I/O error) must not cost
+                    # every pool its buffered notifications; it stays dirty
+                    # in memory and the next persist retries the rows
+                    log.exception('[%s] persist of pool %s/%s failed',
+                                  self.instance_name, sid, name)
 
         if not batch:
             return

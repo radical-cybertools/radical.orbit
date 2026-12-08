@@ -315,7 +315,7 @@ the pilots and the live (`QUEUED`/`RUNNING`) tasks are recovered.
 
 `task_history` (pool-level, both declaration shapes; default `1000`,
 `>= 0`) is how many finished tasks the dispatcher keeps in memory per
-pool; older ones are dropped once their result has been delivered.
+pool; older ones are dropped from memory once written to the database.
 `GET task/{sid}/{task_id}` (and a resubmit of a `DONE` task) still answers
 for a dropped task, from the database.  The verbose pool summary's
 `recent_tasks` lists in-memory tasks only.

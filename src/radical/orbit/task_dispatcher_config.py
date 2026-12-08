@@ -203,9 +203,8 @@ class PoolConfig:
 
     Memory (pool-level, either shape): ``task_history`` -- how many
     finished tasks the dispatcher keeps in memory per pool (default 1000).
-    Older ones are dropped from memory once their result has been
-    delivered; a status query for one still answers from the pool's
-    ``state.db``.
+    Older ones are dropped from memory once written to the pool's
+    ``state.db``; a status query for one still answers from there.
     '''
     name            : str                # unique within (name, endpoint_name) tuple
     queue           : str                # batch queue name

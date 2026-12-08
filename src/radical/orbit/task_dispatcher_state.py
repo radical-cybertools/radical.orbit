@@ -34,6 +34,7 @@ Task:   ``QUEUED → RUNNING → (DONE | FAILED | CANCELED)``
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
@@ -438,6 +439,7 @@ class PoolStore:
         self._path = self._dir / DB_NAME
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
+        self._closed = False
 
     @property
     def path(self) -> Path:
@@ -459,13 +461,29 @@ class PoolStore:
         return self._conn
 
     def close(self) -> None:
-        '''Close the connection (reopened on the next use).'''
+        '''Close the connection.  A later use (a late flush for a
+        torn-down pool) opens one for that call only.'''
         with self._lock:
-            if self._conn is not None:
-                try:
-                    self._conn.close()
-                finally:
-                    self._conn = None
+            self._closed = True
+            self._drop_conn()
+
+    def _drop_conn(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            finally:
+                self._conn = None
+
+    @contextlib.contextmanager
+    def _using(self):
+        '''Hold the lock and yield the connection; after :meth:`close`,
+        close it again when done, so a late call leaks no descriptor.'''
+        with self._lock:
+            try:
+                yield self._db()
+            finally:
+                if self._closed:
+                    self._drop_conn()
 
     # -- replay probe -----------------------------------------------------
 
@@ -516,11 +534,32 @@ class PoolStore:
         # Not "no database yet": an import killed before its one commit
         # leaves a database without a config row, and is simply redone.
         legacy = self._dir / LEGACY_NAME
-        if legacy.is_file() and not self._has_config():
-            self._migrate(legacy)
+        try:
+            if legacy.is_file() and not self._has_config():
+                self._migrate(legacy)
+            return self._load()
+        except sqlite3.DatabaseError as e:
+            # a damaged database must not keep the pool from ever being
+            # declared again: set it aside and start empty, as an
+            # unreadable state.json did
+            self._set_aside(e)
+            return self._load()
 
+    def _set_aside(self, err: Exception) -> None:
+        '''Move a damaged ``state.db`` (and its journal) out of the way.'''
         with self._lock:
-            db   = self._db()
+            self._drop_conn()
+        stamp = time.strftime('%Y%m%d-%H%M%S')
+        for name in (DB_NAME, DB_NAME + '-journal'):
+            src = self._dir / name
+            if src.exists():
+                os.replace(src, self._dir / f'{name}.corrupt-{stamp}')
+        log.error('task_dispatcher: damaged pool state %s (%s): set aside '
+                  'as %s.corrupt-%s; the pool starts empty',
+                  self._path, err, DB_NAME, stamp)
+
+    def _load(self) -> dict:
+        with self._using() as db:
             meta = dict(db.execute('SELECT key, value FROM meta'))
             pilots = {}
             for (record,) in db.execute('SELECT record FROM pilots'):
@@ -544,8 +583,8 @@ class PoolStore:
         '''Whether the database exists and holds a pool config.'''
         if not self._path.is_file():
             return False
-        with self._lock:
-            row = self._db().execute(
+        with self._using() as db:
+            row = db.execute(
                 "SELECT 1 FROM meta WHERE key = 'config'").fetchone()
         return row is not None
 
@@ -581,8 +620,7 @@ class PoolStore:
         n = len(meta_rows) + len(pilot_rows) + len(task_rows)
         if not n:
             return 0
-        with self._lock:
-            db = self._db()
+        with self._using() as db:
             db.execute('BEGIN IMMEDIATE')
             try:
                 if meta_rows:
@@ -610,16 +648,31 @@ class PoolStore:
 
     def load_task(self, task_id: str) -> TaskRecord | None:
         '''Return one task's record from the database, or ``None``.'''
-        with self._lock:
-            row = self._db().execute(
+        with self._using() as db:
+            row = db.execute(
                 'SELECT record, task_dict FROM tasks WHERE task_id = ?',
                 (task_id,)).fetchone()
         return None if row is None else task_from_row(*row)
+
+    def load_tasks(self, task_ids: Iterable[str]) -> dict[str, TaskRecord]:
+        '''Return the stored records of *task_ids* (those that exist), in
+        one query per 500 ids: a submit batch is checked at once.'''
+        ids, out = list(task_ids), {}
+        with self._using() as db:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                marks = ','.join('?' * len(chunk))
+                for record, td in db.execute(
+                        f'SELECT record, task_dict FROM tasks '
+                        f'WHERE task_id IN ({marks})', chunk):
+                    rec = task_from_row(record, td)
+                    out[rec.task_id] = rec
+        return out
 
     def count(self, table: str) -> int:
         '''Return the number of rows in *table* (``pilots`` / ``tasks``).'''
         if table not in ('pilots', 'tasks'):
             raise ValueError(table)
-        with self._lock:
-            return self._db().execute(
+        with self._using() as db:
+            return db.execute(
                 f'SELECT COUNT(*) FROM {table}').fetchone()[0]
