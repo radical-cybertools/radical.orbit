@@ -5335,39 +5335,41 @@ class TestLateOutcomeOfALostPilot:
                 assert plugin._claim(ps, task, pa)
                 hung = asyncio.create_task(
                     plugin._do_rhapsody_submit(ps, [task], pa))
-                assert await asyncio.to_thread(entered.wait, 5)
+                try:
+                    assert await asyncio.to_thread(entered.wait, 5)
 
-                plugin._mark_pilot_failed(ps, pa, 'child endpoint lost')
-                assert task.state == TASK_QUEUED
+                    plugin._mark_pilot_failed(ps, pa, 'child endpoint lost')
+                    assert task.state == TASK_QUEUED
 
-                with patch.object(ps.policy, 'pick_dispatch',
-                                  side_effect=[(task, pb), None]):
-                    plugin._drain_pending(ps)
-                    for _ in range(500):        # up to 5 s
-                        if rh['endpoint0_p.b'].submit_tasks.called:
-                            break
-                        await asyncio.sleep(0.01)
-                rh['endpoint0_p.b'].submit_tasks.assert_called_once()
-
-                release.set()
-                await hung
+                    with patch.object(ps.policy, 'pick_dispatch',
+                                      side_effect=[(task, pb), None]):
+                        plugin._drain_pending(ps)
+                        for _ in range(500):        # up to 5 s
+                            if rh['endpoint0_p.b'].submit_tasks.called:
+                                break
+                            await asyncio.sleep(0.01)
+                    rh['endpoint0_p.b'].submit_tasks.assert_called_once()
+                finally:
+                    # an early failure must not leave A's submit hanging
+                    release.set()
+                    await hung
 
         asyncio.run(drive())
         # a flush scheduled on that loop died with it: settle it here, so
         # later events on this plugin are not buffered behind a stuck flag
         plugin._flush_rh()
-        plugin._test_uid_a = sent_a[0]
-        return plugin, ps, task, pa, pb
+        return plugin, ps, task, pa, pb, sent_a[0]
 
     def test_late_submit_error_leaves_the_requeued_task_alive(self, tmp_path):
-        plugin, ps, task, pa, pb = self._requeue_during_hung_submit(tmp_path)
+        plugin, ps, task, pa, pb, uid_a = \
+            self._requeue_during_hung_submit(tmp_path)
         assert task.state    == TASK_RUNNING
         assert task.pilot_id == 'p.b'
         assert task.error is None
         assert task.requeues == 1
         # B's mapping survived, so B's completion still reaches the task
         uid_b = task.rhapsody_uid
-        assert uid_b != plugin._test_uid_a
+        assert uid_b != uid_a
         assert plugin._uid_to_task[uid_b] == ('A', 'cpu', 't.1')
         assert pb.in_flight == 1
         plugin._on_event({
@@ -5379,11 +5381,12 @@ class TestLateOutcomeOfALostPilot:
 
     def test_stale_terminal_event_from_the_old_pilot_is_dropped(
             self, tmp_path):
-        plugin, ps, task, pa, pb = self._requeue_during_hung_submit(tmp_path)
+        plugin, ps, task, pa, pb, uid_a = \
+            self._requeue_during_hung_submit(tmp_path)
         plugin._on_event({
             'plugin': 'rhapsody', 'topic': 'task_status',
             'src'   : 'endpoint0_p.a',
-            'data'  : {'uid': plugin._test_uid_a, 'state': 'CANCELED'}})
+            'data'  : {'uid': uid_a, 'state': 'CANCELED'}})
         assert task.state == TASK_RUNNING
         assert task.rhapsody_uid in plugin._uid_to_task
 
