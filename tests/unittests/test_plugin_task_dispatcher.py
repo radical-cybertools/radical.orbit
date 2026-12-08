@@ -2932,20 +2932,22 @@ class TestClassPoolSummary:
 
 class TestPoolDetailSize:
     """The verbose pool view must fit a transport frame however large the
-    pool's tasks are: its ``recent_tasks`` window carries no submitted
-    task payloads (a rhapsody-dialect ``task_dict`` can hold a
-    cloudpickled function of 100s of KB) and no unbounded task error."""
+    pool's tasks are: its ``recent_tasks`` entries carry only the scalar
+    fields of a task and a bounded ``error``."""
 
     # Far below the 4 MiB frame cap: the reply also carries pilots.
     BOUND = 256 * 1024
 
-    def _fill(self, ps, sid, n=200, payload=120 * 1024):
+    def _fill(self, ps, sid, n=200, payload=120 * 1024, pool='cpu'):
         blob = 'x' * payload
         now  = time.time()
         for i in range(n):
             ps.tasks[f't.{i}'] = TaskRecord(
-                task_id=f't.{i}', pool='cpu', owning_sid=sid, cmd=[],
-                cwd='', state=TASK_FAILED, arrival_ts=now + i,
+                task_id=f't.{i}', pool=pool, owning_sid=sid,
+                cmd=['python', '-c', blob], cwd='/s' + blob,
+                inputs=[blob], outputs=[blob], spooled=[blob],
+                requirements={'x': blob},
+                state=TASK_FAILED, arrival_ts=now + i,
                 error='E' * payload,
                 task_dict={'uid': f't.{i}', 'function': f'cloudpickle::{blob}'})
 
@@ -2962,115 +2964,51 @@ class TestPoolDetailSize:
         recent = r.json()['recent_tasks']
         assert len(recent) == 50
         assert recent[0]['task_id'] == 't.199'      # newest first
-        assert 'task_dict' not in recent[0]
-        assert len(recent[0]['error']) <= 1024
+        assert recent[0]['state']   == TASK_FAILED
+        for key in ('task_dict', 'cmd', 'cwd', 'inputs', 'outputs',
+                    'spooled', 'requirements'):
+            assert key not in recent[0]
+        assert len(recent[0]['error']) == 1024
         assert recent[0]['error_truncated'] is True
-        assert r.json()['recent_tasks_truncated'] is False
 
         r = client.get(f'{plugin.namespace}/fleet/{sid}')
         assert r.status_code == 200
         assert len(r.content) < self.BOUND, len(r.content)
 
-    def test_large_cmd_stops_the_window(self, tmp_path):
-        """Any large field is bounded: here an exec-style ``cmd``."""
+    def test_short_error_is_kept(self, tmp_path):
         _, plugin = _make_plugin(tmp_path)
         client = TestClient(plugin._app)
         sid = _session_with_cpu(client, plugin, sid='A')
         ps  = _pool(plugin, sid, 'cpu')
-        now = time.time()
-        for i in range(50):
-            ps.tasks[f't.{i}'] = TaskRecord(
-                task_id=f't.{i}', pool='cpu', owning_sid=sid,
-                cmd=['python', '-c', 'x' * 100 * 1024], cwd='/s',
-                arrival_ts=now + i)
+        ps.tasks['t.0'] = TaskRecord(
+            task_id='t.0', pool='cpu', owning_sid=sid, cmd=['true'],
+            cwd='/s', state=TASK_FAILED, error='boom')
+        ps.tasks['t.1'] = TaskRecord(
+            task_id='t.1', pool='cpu', owning_sid=sid, cmd=['true'],
+            cwd='/s', arrival_ts=1.0)
+        recent = client.get(
+            f'{plugin.namespace}/pool/{sid}/cpu').json()['recent_tasks']
+        by_id = {t['task_id']: t for t in recent}
+        assert by_id['t.0']['error'] == 'boom'
+        assert by_id['t.0']['error_truncated'] is False
+        assert by_id['t.1']['error'] is None
+        assert by_id['t.1']['error_truncated'] is False
 
-        r = client.get(f'{plugin.namespace}/pool/{sid}/cpu')
-        assert r.status_code == 200
-        assert len(r.content) < 1024 * 1024, len(r.content)
-        d = r.json()
-        assert d['recent_tasks_truncated'] is True
-        assert 0 < len(d['recent_tasks']) < 50
-        assert d['recent_tasks'][0]['task_id'] == 't.49'
-        assert d['recent_tasks'][0]['error_truncated'] is False
-
-    def test_one_huge_task_hides_no_others(self, tmp_path):
-        _, plugin = _make_plugin(tmp_path)
-        client = TestClient(plugin._app)
-        sid = _session_with_cpu(client, plugin, sid='A')
-        ps  = _pool(plugin, sid, 'cpu')
-        now = time.time()
-        for i in range(5):
-            ps.tasks[f't.{i}'] = TaskRecord(
-                task_id=f't.{i}', pool='cpu', owning_sid=sid,
-                cmd=['true'], cwd='/s', arrival_ts=now + i)
-        ps.tasks['t.huge'] = TaskRecord(
-            task_id='t.huge', pool='cpu', owning_sid=sid,
-            cmd=['x' * 600 * 1024], cwd='/s', arrival_ts=now + 10)
-
-        d = client.get(f'{plugin.namespace}/pool/{sid}/cpu').json()
-        assert d['recent_tasks_truncated'] is True
-        assert [t['task_id'] for t in d['recent_tasks']] == \
-            ['t.4', 't.3', 't.2', 't.1', 't.0']
-
-    def test_fleet_shares_the_budget(self, tmp_path):
+    def test_fleet_with_many_pools_is_bounded(self, tmp_path):
         _, plugin = _make_plugin(tmp_path)
         client = TestClient(plugin._app)
         names  = [f'p{i}' for i in range(8)]
         sid    = _register(client, plugin, body={
             'sid': 'A', 'pools': [_pool_dict(name=n) for n in names]})
-        now = time.time()
         for n in names:
-            ps = _pool(plugin, sid, n)
-            for i in range(50):
-                ps.tasks[f't.{i}'] = TaskRecord(
-                    task_id=f't.{i}', pool=n, owning_sid=sid,
-                    cmd=['x' * 20 * 1024], cwd='/s', arrival_ts=now + i)
+            self._fill(_pool(plugin, sid, n), sid, n=50, payload=20 * 1024,
+                       pool=n)
 
         r = client.get(f'{plugin.namespace}/fleet/{sid}')
         assert r.status_code == 200
         assert len(r.content) < 1024 * 1024, len(r.content)
-
-    @pytest.mark.parametrize('busy', ['p0', 'p7'])
-    def test_fleet_passes_unused_budget_on(self, tmp_path, busy):
-        """Idle pools leave their share to a busy one, wherever it is."""
-        _, plugin = _make_plugin(tmp_path)
-        client = TestClient(plugin._app)
-        names  = [f'p{i}' for i in range(8)]
-        sid    = _register(client, plugin, body={
-            'sid': 'A', 'pools': [_pool_dict(name=n) for n in names]})
-        ps  = _pool(plugin, sid, busy)
-        now = time.time()
-        for i in range(50):     # ~250 KiB: over an even 1/8 share
-            ps.tasks[f't.{i}'] = TaskRecord(
-                task_id=f't.{i}', pool=busy, owning_sid=sid,
-                cmd=['x' * 5 * 1024], cwd='/s', arrival_ts=now + i)
-
-        d = client.get(f'{plugin.namespace}/fleet/{sid}').json()['pools'][busy]
-        assert len(d['recent_tasks']) == 50
-        assert d['recent_tasks_truncated'] is False
-
-    def test_budget_follows_the_frame_cap(self, tmp_path):
-        app = FastAPI()
-        app.state.endpoint_name    = 'endpoint0'
-        app.state.broker_url       = 'https://localhost:9999'
-        app.state.broker_caller    = None
-        app.state.broker_tap       = None
-        app.state.endpoint_service = MagicMock(_frame_cap=512 * 1024)
-        plugin = PluginTaskDispatcher(
-            app, instance_name='task_dispatcher',
-            state_root=tmp_path / 'state', scratch_root=tmp_path / 'scratch')
-        assert plugin._recent_tasks_bytes == 64 * 1024
-        client = TestClient(plugin._app)
-        sid = _session_with_cpu(client, plugin, sid='A')
-        ps  = _pool(plugin, sid, 'cpu')
-        now = time.time()
-        for i in range(50):
-            ps.tasks[f't.{i}'] = TaskRecord(
-                task_id=f't.{i}', pool='cpu', owning_sid=sid,
-                cmd=['x' * 10 * 1024], cwd='/s', arrival_ts=now + i)
-        d = client.get(f'{plugin.namespace}/pool/{sid}/cpu').json()
-        assert d['recent_tasks_truncated'] is True
-        assert len(d['recent_tasks']) < 7
+        for n in names:
+            assert len(r.json()['pools'][n]['recent_tasks']) == 50
 
     def test_full_record_stays_available(self, tmp_path):
         _, plugin = _make_plugin(tmp_path)

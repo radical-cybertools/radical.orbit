@@ -37,7 +37,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import concurrent.futures
-import json
 import logging
 import math
 import os
@@ -179,21 +178,21 @@ _NO_MPI_BACKENDS = NO_MPI_BACKENDS
 _MAX_INPUT_BYTES  = 2 * 1024 * 1024      # per file
 _MAX_INPUTS_BYTES = 8 * 1024 * 1024      # per submit
 
+# The verbose pool view (``pool/{sid}/{name}``, ``fleet/{sid}``) lists the
+# newest ``_RECENT_TASKS`` tasks as summaries: only the scalar fields of
+# ``_TASK_SUMMARY_FIELDS``, ``error`` cut to ``TASK_ERROR_VIEW_MAX``
+# characters, so each entry is small whatever the task carries.
+_RECENT_TASKS        = 50
+TASK_ERROR_VIEW_MAX  = 1024
+_TASK_SUMMARY_FIELDS = ('task_id', 'pool', 'state', 'pilot_id', 'member_id',
+                        'rhapsody_uid', 'priority', 'attempt', 'requeues',
+                        'submitted_at', 'started_at', 'finished_at',
+                        'arrival_ts', 'exit_code')
+
 # Marker file ``put`` to a non-shared member when a task carries no inputs,
 # purely to create its cwd there: the staging plugin offers put/get/list
 # and no mkdir, and one zero-byte put is cheaper than a new route.
 _CWD_MARKER = '.orbit-cwd'
-
-# The verbose pool view (``pool/{sid}/{name}``, ``fleet/{sid}``) lists the
-# newest ``_RECENT_TASKS`` tasks in their summary form
-# (:meth:`PluginTaskDispatcher._task_summary`, ``error`` cut to
-# ``TASK_ERROR_VIEW_MAX`` characters), at most an ``_RECENT_TASKS_RATIO``-th
-# of the effective frame cap as JSON in all, whatever field is large
-# (``cmd``, ``requirements``, ...), skipping any summary that would not fit;
-# ``fleet/{sid}`` shares it across the session's pools.
-_RECENT_TASKS       = 50
-_RECENT_TASKS_RATIO = 8
-TASK_ERROR_VIEW_MAX = 1024
 
 
 def child_endpoint_name(pool: str, member_id: str | None, pid: str) -> str:
@@ -1258,8 +1257,6 @@ class PluginTaskDispatcher(Plugin):
         # dominant latency cost of pool mode.
         self._notify_window       = _resolve_notify_window()
         self._notify_batch_bytes  = resolve_frame_cap(app) // BUDGET_RATIO
-        self._recent_tasks_bytes  = resolve_frame_cap(app) \
-                                    // _RECENT_TASKS_RATIO
         self._rh_notify_buf: list[dict]           = []
         self._rh_notify_bytes                     = 0
         self._rh_notify_lock                      = threading.Lock()
@@ -2240,24 +2237,10 @@ class PluginTaskDispatcher(Plugin):
         '''Return this session's fleet snapshot.  Strictly isolated.'''
         sid = request.path_params['sid']
         self._require_known_session(sid)
-        pools = self._pool_states.get(sid, {})
-        # One reply for all pools: they share the recent-task byte budget.
-        # Water-filling: smallest demand first, each pool getting an even
-        # share of what is left, so what one leaves unused goes to the rest.
-        views  = {name: self._recent_views(ps) for name, ps in pools.items()}
-        demand = {name: sum(size for _, size in v)
-                  for name, v in views.items()}
-        left, recent = self._recent_tasks_bytes, {}
-        for i, name in enumerate(sorted(views, key=demand.get)):
-            share = left // (len(views) - i)
-            tasks, cut, used = self._fit_views(views[name], share)
-            recent[name] = (tasks, cut)
-            left -= used
         return {
             'pools': {
-                name: self._summarize_pool(ps, verbose=True,
-                                           recent=recent[name])
-                for name, ps in pools.items()
+                name: self._summarize_pool(ps, verbose=True)
+                for name, ps in self._pool_states.get(sid, {}).items()
             }
         }
 
@@ -4436,55 +4419,23 @@ class PluginTaskDispatcher(Plugin):
         '''Return the plain-dict view of a task record.'''
         return asdict(task)
 
-    def _task_summary(self, task: TaskRecord) -> dict:
+    @staticmethod
+    def _task_summary(task: TaskRecord) -> dict:
         '''Return the bounded view of a task record for pool summaries.
 
-        The verbose pool view lists up to ``_RECENT_TASKS`` tasks, and a
-        full record is unbounded: a rhapsody-dialect ``task_dict`` carries
-        the submitted task (a cloudpickled function can be 100s of KB) and
-        ``error`` whatever the executor reported.  Fifty such records
-        outgrew the transport frame cap.  So the summary drops
-        ``task_dict`` and cuts ``error`` to ``TASK_ERROR_VIEW_MAX``
-        characters (then flagged ``error_truncated``);
-        ``task/{sid}/{task_id}`` still answers the full record.
+        A full record is unbounded (``task_dict`` can hold a cloudpickled
+        function, ``cmd`` / ``requirements`` / file lists any size, ``error``
+        whatever the executor reported), and fifty of them outgrew the
+        transport frame cap.  The summary keeps the scalar fields only and
+        ``error`` cut to ``TASK_ERROR_VIEW_MAX`` characters (flagged
+        ``error_truncated``); ``task/{sid}/{task_id}`` has the full record.
         '''
-        view = asdict(replace(task, task_dict=None))
-        del view['task_dict']
-        cut = bool(view['error']) and len(view['error']) > TASK_ERROR_VIEW_MAX
-        if cut:
-            view['error'] = view['error'][:TASK_ERROR_VIEW_MAX]
+        view  = {k: getattr(task, k) for k in _TASK_SUMMARY_FIELDS}
+        error = task.error
+        cut   = bool(error) and len(error) > TASK_ERROR_VIEW_MAX
+        view['error']           = error[:TASK_ERROR_VIEW_MAX] if cut else error
         view['error_truncated'] = cut
         return view
-
-    def _recent_views(self, ps: PoolState) -> list[tuple[dict, int]]:
-        '''Return the ``_RECENT_TASKS`` newest task summaries, newest
-        first, each with its JSON size in bytes.
-
-        Measured as ``json.dumps`` with its ASCII escaping and default
-        separators, never less than the reply body.
-        '''
-        newest = sorted(ps.tasks.values(), key=lambda t: t.arrival_ts,
-                        reverse=True)[:_RECENT_TASKS]
-        views  = [self._task_summary(t) for t in newest]
-        return [(v, len(json.dumps(v, default=str))) for v in views]
-
-    @staticmethod
-    def _fit_views(views: list[tuple[dict, int]],
-                   budget: int) -> tuple[list[dict], bool, int]:
-        '''Return the summaries of *views* that fit *budget* bytes, whether
-        any was left out, and the bytes used.
-
-        One that does not fit is skipped, so a single huge task hides no
-        others.
-        '''
-        out, used, cut = [], 0, False
-        for view, size in views:
-            if used + size > budget:
-                cut = True
-                continue
-            used += size
-            out.append(view)
-        return out, cut, used
 
     def _pilot_dict(self, pilot: PilotRecord) -> dict:
         '''Return the plain-dict view of a pilot record.'''
@@ -4504,9 +4455,7 @@ class PluginTaskDispatcher(Plugin):
             for name, size in sizes.items()
         }
 
-    def _summarize_pool(self, ps: PoolState, verbose: bool = False,
-                        recent: tuple[list[dict], bool] | None = None
-                        ) -> dict:
+    def _summarize_pool(self, ps: PoolState, verbose: bool = False) -> dict:
         '''Return a summary dict for one pool (optionally verbose).
 
         Every pre-121 key stays exactly as it was — the flat
@@ -4544,11 +4493,12 @@ class PluginTaskDispatcher(Plugin):
         }
         if verbose:
             summary['pilots'] = [self._pilot_dict(p) for p in live]
-            if recent is None:      # *recent*: the fleet's shared budget
-                recent = self._fit_views(self._recent_views(ps),
-                                         self._recent_tasks_bytes)[:2]
-            summary['recent_tasks'], summary['recent_tasks_truncated'] = \
-                recent
+            summary['recent_tasks'] = [
+                self._task_summary(t)
+                for t in sorted(ps.tasks.values(),
+                                key=lambda t: t.arrival_ts,
+                                reverse=True)[:_RECENT_TASKS]
+            ]
             # Pool-level history covers pilots whose member has since been
             # removed (they are in no member's list) -- which is exactly
             # why the pool total is reported rather than summed from the

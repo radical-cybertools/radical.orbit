@@ -434,16 +434,13 @@ directories are, after 30 idle days).  A long-lived pool's verbose summary
 therefore grows with its pilot count; `recent_tasks` stays capped at 50.
 
 `recent_tasks` (verbose view, also in `fleet/{sid}`) lists the 50 newest
-tasks in **summary** form: the task record without `task_dict` (the
-submitted rhapsody-dialect task, which may hold a cloudpickled function of
-any size) and with `error` cut to 1024 characters (`error_truncated`
-says whether it was).  The summaries listed fit an eighth of the
-effective transport frame cap as JSON (512 KiB by default; `fleet/{sid}`
-shares that across the session's pools, what one leaves unused going to
-the others); a task whose
-summary does not fit (a huge `cmd`, say) is left out and
-`recent_tasks_truncated` is `true`.  This bounds the task list only:
-`pilots`, `pilot_history` and `members` are not budgeted (see above).  `GET task/{sid}/{task_id}` returns the full record.
+tasks as **summaries**: `task_id`, `pool`, `state`, `pilot_id`,
+`member_id`, `rhapsody_uid`, `priority`, `attempt`, `requeues`, the
+timestamps, `exit_code`, and `error` cut to 1024 characters
+(`error_truncated` says whether it was).  The fields that can be any size
+(`cmd`, `cwd`, `inputs`, `outputs`, `requirements`, `spooled`,
+`task_dict`) are left out, so each entry is small whatever the task
+carries.  `GET task/{sid}/{task_id}` returns the full record.
 
 ### `submit/{sid}` body
 
