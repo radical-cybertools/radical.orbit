@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import json
 import concurrent.futures
 import logging
 import math
@@ -177,6 +178,18 @@ _NO_MPI_BACKENDS = NO_MPI_BACKENDS
 # as that cap allows.
 _MAX_INPUT_BYTES  = 2 * 1024 * 1024      # per file
 _MAX_INPUTS_BYTES = 8 * 1024 * 1024      # per submit
+
+# The verbose pool view (``pool/{sid}/{name}``, ``fleet/{sid}``) lists the
+# newest ``_RECENT_TASKS`` tasks as summaries: only the scalar fields of
+# ``_TASK_SUMMARY_FIELDS``, ``error`` cut to ``TASK_ERROR_VIEW_MAX``
+# characters, so each entry is small whatever the task carries.
+_RECENT_TASKS        = 50
+TASK_ERROR_VIEW_MAX  = 1024
+_TASK_SUMMARY_FIELDS = ('task_id', 'pool', 'owning_sid', 'state', 'pilot_id',
+                        'member_id', 'rhapsody_uid', 'priority', 'attempt',
+                        'requeues', 'submitted_at', 'started_at',
+                        'finished_at', 'arrival_ts', 'exit_code',
+                        'cwd_assigned')
 
 # Marker file ``put`` to a non-shared member when a task carries no inputs,
 # purely to create its cwd there: the staging plugin offers put/get/list
@@ -4508,6 +4521,31 @@ class PluginTaskDispatcher(Plugin):
         '''Return the plain-dict view of a task record.'''
         return asdict(task)
 
+    @staticmethod
+    def _task_summary(task: TaskRecord) -> dict:
+        '''Return the bounded view of a task record for pool summaries.
+
+        A full record is unbounded (``task_dict`` can hold a cloudpickled
+        function, ``cmd`` / ``requirements`` / file lists any size, ``error``
+        whatever the executor reported), and fifty of them outgrew the
+        transport frame cap.  The summary keeps the scalar fields only and
+        ``error`` cut to ``TASK_ERROR_VIEW_MAX`` characters (flagged
+        ``error_truncated``); ``task/{sid}/{task_id}`` has the full record.
+        '''
+        view  = {k: getattr(task, k) for k in _TASK_SUMMARY_FIELDS}
+        # the child's frame decides the type: a non-string is rendered as
+        # JSON text (readable; once cut, no longer parseable), else str()
+        error = task.error
+        if error is not None and not isinstance(error, str):
+            try:
+                error = json.dumps(error, default=str)
+            except (TypeError, ValueError):     # e.g. bytes keys
+                error = str(error)
+        cut   = bool(error) and len(error) > TASK_ERROR_VIEW_MAX
+        view['error']           = error[:TASK_ERROR_VIEW_MAX] if cut else error
+        view['error_truncated'] = cut
+        return view
+
     def _pilot_dict(self, pilot: PilotRecord) -> dict:
         '''Return the plain-dict view of a pilot record.'''
         return asdict(pilot)
@@ -4565,10 +4603,10 @@ class PluginTaskDispatcher(Plugin):
         if verbose:
             summary['pilots'] = [self._pilot_dict(p) for p in live]
             summary['recent_tasks'] = [
-                self._task_dict(t)
+                self._task_summary(t)
                 for t in sorted(ps.tasks.values(),
                                 key=lambda t: t.arrival_ts,
-                                reverse=True)[:50]
+                                reverse=True)[:_RECENT_TASKS]
             ]
             # Pool-level history covers pilots whose member has since been
             # removed (they are in no member's list) -- which is exactly
