@@ -273,6 +273,38 @@ class TestMigration:
         assert not ps.tasks['t.1']._dirty
         assert ps.store.load_task('t.1') is not None
 
+    def test_a_submit_is_not_acked_when_its_persist_fails(self, tmp_path):
+        """The ack promises the task is on disk: a store error is a 503;
+        the task stays queued in memory and a resubmit attaches to it."""
+        from unittest.mock import patch
+        plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = client.post(f'{plugin.namespace}/register_session', json={
+            'pools': [_pool_dict()]}).json()['sid']
+        ps = plugin._pool_states[sid]['cpu']
+        body = {'pool': 'cpu', 'task_id': 't.1', 'cmd': ['true'],
+                'cwd': '/tmp/t.1'}
+        with patch.object(ps.store, 'write',
+                          side_effect=OSError('disk full')):
+            r = client.post(f'{plugin.namespace}/submit/{sid}', json=body)
+        assert r.status_code == 503
+        assert ps.tasks['t.1'].state == TASK_QUEUED
+        r = client.post(f'{plugin.namespace}/submit/{sid}', json=body)
+        assert r.status_code == 200, r.text
+
+    def test_a_stale_legacy_file_beside_an_import_is_set_aside(
+            self, tmp_path):
+        """The import committed, its rename was cut short."""
+        state_dir = tmp_path / 'pool'
+        store = PoolStore(state_dir)
+        store.write(meta={'config': {'name': 'db'}})
+        store.close()
+        write_json_atomic(state_dir / 'state.json',
+                          {'config': {'name': 'json'}})
+        assert PoolStore(state_dir).load()['config'] == {'name': 'db'}
+        assert not (state_dir / 'state.json').exists()
+        assert (state_dir / 'state.json.migrated').exists()
+
     def test_a_locked_database_is_not_set_aside(self, tmp_path):
         """'database is locked' is not damage: the error propagates and
         the file stays."""

@@ -364,7 +364,9 @@ class TestPoolStore:
         write_json_atomic(tmp_path / 'state.json',
                           {'config': {'name': 'json'}})
         assert PoolStore(tmp_path).load()['config'] == {'name': 'db'}
-        assert (tmp_path / 'state.json').exists()
+        # the stale file is set aside, not imported
+        assert not (tmp_path / 'state.json').exists()
+        assert (tmp_path / 'state.json.migrated').exists()
 
 
 class TestTaskDirtyFlag:

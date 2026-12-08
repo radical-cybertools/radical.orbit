@@ -42,6 +42,7 @@ import logging
 import math
 import os
 import shutil
+import sqlite3
 import threading
 import time
 import urllib.parse
@@ -633,7 +634,7 @@ class PoolState:
         self.scratch_base = scratch_base
         self.owning_sid   = owning_sid
         self._plugin      = plugin
-        self._persist_failing = False
+        self._persist_failing = False   # a failure streak: logged once
 
         state_dir.mkdir(parents=True, exist_ok=True)
         scratch_base.mkdir(parents=True, exist_ok=True)
@@ -793,7 +794,14 @@ class PoolState:
         '''
         rec = self.tasks.get(task_id)
         if rec is None:
-            rec = self.store.load_task(task_id)
+            try:
+                rec = self.store.load_task(task_id)
+            except sqlite3.Error as e:
+                # a failing store reads as a miss, as it fails a persist
+                # without raising: the caller decides on memory alone
+                log.warning('task_dispatcher: pool %s/%s: cannot read task '
+                            '%s: %s', self.owning_sid, self.config.name,
+                            task_id, e)
         return rec
 
     def get_tasks(self, task_ids: list[str]) -> dict[str, TaskRecord]:
@@ -803,10 +811,15 @@ class PoolState:
                   if tid in self.tasks}
         missed = [tid for tid in task_ids if tid not in out]
         if missed:
-            out.update(self.store.load_tasks(missed))
+            try:
+                out.update(self.store.load_tasks(missed))
+            except sqlite3.Error as e:
+                log.warning('task_dispatcher: pool %s/%s: cannot read '
+                            '%d task(s): %s', self.owning_sid,
+                            self.config.name, len(missed), e)
         return out
 
-    def persist(self) -> int:
+    def persist(self, strict: bool = False) -> int:
         '''Write what changed since the last persist, in one transaction.
 
         The config (and owning sid) row is written when it changed, each
@@ -815,15 +828,19 @@ class PoolState:
         finished tasks beyond ``config.task_history`` are dropped from
         memory.  Returns the number of rows written.
 
-        Never raises: a store error (locked, I/O, disk full) is logged, the
-        rows stay dirty, and the plugin retries the pool after
-        :data:`_PERSIST_RETRY_SEC` -- every caller (drain, submit, the
-        notification flush) goes on with its in-memory state.
+        A store error (locked, I/O, disk full) is logged, the rows stay
+        dirty, and the plugin retries the pool after
+        :data:`_PERSIST_RETRY_SEC`, so the caller (drain, routes, the
+        notification flush) goes on with its in-memory state.  With
+        *strict* (a submit, whose ack promises the task is on disk) the
+        error is raised too, after the retry is armed.
         '''
         try:
             written = self._write_changes()
         except Exception as e:
             self._persist_failed(e)
+            if strict:
+                raise
             return 0
         if self._persist_failing:
             self._persist_failing = False
@@ -1372,6 +1389,7 @@ class PluginTaskDispatcher(Plugin):
         # pools whose persist failed, retried on their own timer
         self._persist_retry: set[tuple[str, str]] = set()
         self._persist_retry_armed                 = False
+        self._retry_task: asyncio.Task | None     = None
         self._dirty_pools: set[tuple[str, str]]   = set()
 
         # Single housekeeping loop; started once a running loop exists.
@@ -1534,10 +1552,10 @@ class PluginTaskDispatcher(Plugin):
             for pool_dir in sorted(sid_dir.iterdir()):
                 if not pool_dir.is_dir():
                     continue
-                payload = PoolStore.read_header(pool_dir)
-                if payload is None:
-                    continue
                 try:
+                    payload = PoolStore.read_header(pool_dir)
+                    if payload is None:
+                        continue
                     cfg = self._pool_config_from_dict(payload['config'])
                     self._materialise_pool(sid, cfg, state_dir=pool_dir)
                 except Exception as e:
@@ -1654,8 +1672,13 @@ class PluginTaskDispatcher(Plugin):
     async def shutdown(self) -> None:
         '''Cancel the housekeeping loop and drop the event tap, then base close.'''
         self._shutting_down = True     # requests answer 410 from here on
-        # anything still coalescing gets its persist and its notification now
+        # anything still coalescing gets its persist and its notification
+        # now, and a failed persist one last try (the retry timer would not
+        # run any more)
         self._flush_rh()
+        self._persist_pending_retries()
+        if self._retry_task is not None:
+            self._retry_task.cancel()
         if self._housekeeping_task is not None \
                 and not self._housekeeping_task.done():
             self._housekeeping_task.cancel()
@@ -1669,6 +1692,9 @@ class PluginTaskDispatcher(Plugin):
             except Exception:
                 pass
             self._untap = None
+        for pools in self._pool_states.values():
+            for ps in pools.values():
+                ps.store.close()
         await super().shutdown()
 
     def _has_absent_pilot(self, ps: 'PoolState') -> bool:
@@ -2456,7 +2482,7 @@ class PluginTaskDispatcher(Plugin):
             arrival_ts   = now,
         )
         pool_state.tasks[task_id] = record
-        pool_state.persist()
+        self._persist_ack(pool_state)
 
         self._dispatch_notify('task_status', self._task_dict(record))
 
@@ -2652,7 +2678,7 @@ class PluginTaskDispatcher(Plugin):
                 fresh = True
 
             if fresh:
-                pool_state.persist()          # once per pool, not per task
+                self._persist_ack(pool_state)  # once per pool, not per task
                 self._drain_pending(pool_state)
 
         return acks
@@ -4384,6 +4410,18 @@ class PluginTaskDispatcher(Plugin):
         if schedule:
             self._schedule_rh_flush(self._notify_window)
 
+    @staticmethod
+    def _persist_ack(pool_state: PoolState) -> None:
+        '''Persist before a submit is acknowledged: a store error is a 503
+        (the task stays queued in memory and the pool is retried; a
+        resubmit of the same id attaches to it).'''
+        try:
+            pool_state.persist(strict=True)
+        except Exception as e:
+            raise HTTPException(
+                status_code=503,
+                detail=f'pool state not persisted: {e}') from e
+
     def _retry_persist(self, sid: str, name: str) -> None:
         '''Persist a pool whose persist failed again after
         :data:`_PERSIST_RETRY_SEC`: an idle pool would otherwise keep its
@@ -4404,16 +4442,25 @@ class PluginTaskDispatcher(Plugin):
             return
 
         async def _later():
-            await asyncio.sleep(_PERSIST_RETRY_SEC)
-            with self._rh_notify_lock:
-                self._persist_retry_armed = False
-                due = list(self._persist_retry)
-                self._persist_retry.clear()
-            for key in due:
-                ps = self._find_pool(*key)
-                if ps is not None:            # torn down meanwhile: done
-                    ps.persist()              # re-arms on failure
-        loop.create_task(_later())
+            try:
+                await asyncio.sleep(_PERSIST_RETRY_SEC)
+            finally:
+                with self._rh_notify_lock:
+                    self._persist_retry_armed = False
+            self._persist_pending_retries()
+        # a strong reference: asyncio keeps tasks only weakly
+        self._retry_task = loop.create_task(_later())
+
+    def _persist_pending_retries(self) -> None:
+        '''Persist every pool whose persist failed (each re-arms the retry
+        on another failure).'''
+        with self._rh_notify_lock:
+            due = list(self._persist_retry)
+            self._persist_retry.clear()
+        for key in due:
+            ps = self._find_pool(*key)
+            if ps is not None:            # torn down meanwhile: done
+                ps.persist()
 
     def _schedule_rh_flush(self, delay: float) -> None:
         '''Arm one delayed flush on the host loop.'''

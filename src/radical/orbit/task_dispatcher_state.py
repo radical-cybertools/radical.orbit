@@ -519,10 +519,16 @@ class PoolStore:
                                 rows.get('owning_sid', '""')),
                             'config'    : json.loads(rows['config'])}
             except (sqlite3.Error, ValueError) as e:
-                log.warning('task_dispatcher: unreadable state %s: %s', db, e)
                 # an import cut short before its schema commit: the legacy
                 # file is still the pool's state
-                if not (state_dir / LEGACY_NAME).is_file():
+                if (state_dir / LEGACY_NAME).is_file():
+                    log.warning('task_dispatcher: unreadable state %s: %s; '
+                                'reading %s', db, e, LEGACY_NAME)
+                elif isinstance(e, sqlite3.OperationalError):
+                    raise           # locked, I/O: not 'no pool here'
+                else:
+                    log.warning('task_dispatcher: unreadable state %s: %s',
+                                db, e)
                     return None
         payload = read_json(state_dir / LEGACY_NAME, default=None)
         if not isinstance(payload, dict) or 'config' not in payload:
@@ -542,8 +548,14 @@ class PoolStore:
         # leaves a database without a config row, and is simply redone.
         legacy = self._dir / LEGACY_NAME
         try:
-            if legacy.is_file() and not self._has_config():
-                self._migrate(legacy)
+            if legacy.is_file():
+                if not self._has_config():
+                    self._migrate(legacy)
+                else:
+                    # imported, but the rename after the commit was cut
+                    # short: the file is stale, set it aside now
+                    os.replace(legacy,
+                               legacy.with_name(LEGACY_NAME + '.migrated'))
             return self._load()
         except sqlite3.DatabaseError as e:
             # A damaged file ('not a database', 'malformed': the base class
