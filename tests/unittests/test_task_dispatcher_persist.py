@@ -231,6 +231,43 @@ class TestMigration:
         store.write(meta={'config': {'name': 'cpu'}})
         assert PoolStore(state_dir).load()['config'] == {'name': 'cpu'}
 
+    def test_a_damaged_database_beside_a_legacy_file_imports_it(
+            self, tmp_path):
+        state_dir = tmp_path / 'pool'
+        state_dir.mkdir()
+        write_json_atomic(state_dir / 'state.json', {
+            'owning_sid': _SID, 'config': {'name': 'cpu'},
+            'pilots': records_to({'p.1': _pilot()}), 'tasks': {}})
+        (state_dir / 'state.db').write_bytes(b'not a database' * 100)
+        payload = PoolStore(state_dir).load()
+        assert payload['config'] == {'name': 'cpu'}
+        assert set(payload['pilots']) == {'p.1'}
+
+    def test_a_failed_persist_is_retried(self, tmp_path):
+        """An idle pool's last rows must not stay off disk."""
+        import asyncio
+        from unittest.mock import patch
+        import radical.orbit.plugin_task_dispatcher as mod
+        plugin = _make_plugin(tmp_path)
+        ps = plugin._materialise_pool(_SID, _cfg())
+        calls, real = [], ps.persist
+
+        def flaky():
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError('disk I/O error')
+            return real()
+
+        async def drive():
+            with patch.object(ps, 'persist', side_effect=flaky), \
+                    patch.object(mod, '_PERSIST_RETRY_SEC', 0.01):
+                plugin._dirty_pools.add((_SID, 'cpu'))
+                plugin._flush_rh()
+                await asyncio.sleep(0.1)
+        asyncio.run(drive())
+        assert len(calls) == 2
+        assert (_SID, 'cpu') not in plugin._dirty_pools
+
     def test_a_locked_database_is_not_set_aside(self, tmp_path):
         """'database is locked' is not damage: the error propagates and
         the file stays."""

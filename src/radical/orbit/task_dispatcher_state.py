@@ -555,6 +555,8 @@ class PoolStore:
             if type(e) is not sqlite3.DatabaseError:
                 raise
             self._set_aside(e)
+            if legacy.is_file():           # the legacy ledger still holds it
+                self._migrate(legacy)
             return self._load()
 
     def _set_aside(self, err: Exception) -> None:

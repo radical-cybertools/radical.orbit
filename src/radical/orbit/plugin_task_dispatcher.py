@@ -95,6 +95,7 @@ _DEFAULT_SCRATCH_ROOT = None
 # older than this threshold is removed by the housekeeping tick.
 _STATE_PRUNE_DAYS    = 30
 _PRUNE_INTERVAL_SEC  = 86400.0   # stale-dir pruning: once a day
+_PERSIST_RETRY_SEC   = 5.0       # a failed pool persist is retried
 
 # Housekeeping tick frequency.
 _TICK_INTERVAL_SEC = 5.0
@@ -4341,11 +4342,12 @@ class PluginTaskDispatcher(Plugin):
                 pool_state.persist()
             except Exception:
                 # as in _flush_rh: the caller's notification and drain must
-                # still run; the rows stay dirty and the next persist
-                # retries them
+                # still run; the rows stay dirty and are retried
                 log.exception('[%s] persist of pool %s/%s failed',
                               self.instance_name, pool_state.owning_sid,
                               pool_state.config.name)
+                self._retry_persist(pool_state.owning_sid,
+                                    pool_state.config.name)
             return
         with self._rh_notify_lock:
             self._dirty_pools.add((pool_state.owning_sid,
@@ -4355,6 +4357,28 @@ class PluginTaskDispatcher(Plugin):
                 self._rh_flush_scheduled = True
         if schedule:
             self._schedule_rh_flush(self._notify_window)
+
+    def _retry_persist(self, sid: str, name: str) -> None:
+        '''Re-mark a pool whose persist failed and flush it again after
+        :data:`_PERSIST_RETRY_SEC`: an idle pool would otherwise keep its
+        last rows (a task's end) off disk until its next change.  Without
+        a running loop (direct-call tests) the next change retries.'''
+        with self._rh_notify_lock:
+            self._dirty_pools.add((sid, name))
+            if self._rh_flush_scheduled:
+                return
+            self._rh_flush_scheduled = True
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            with self._rh_notify_lock:
+                self._rh_flush_scheduled = False
+            return
+
+        async def _later():
+            await asyncio.sleep(_PERSIST_RETRY_SEC)
+            self._flush_rh()
+        loop.create_task(_later())
 
     def _schedule_rh_flush(self, delay: float) -> None:
         '''Arm one delayed flush on the host loop.'''
@@ -4386,10 +4410,11 @@ class PluginTaskDispatcher(Plugin):
                     ps.persist()
                 except Exception:
                     # one pool's store (locked, I/O error) must not cost
-                    # every pool its buffered notifications; it stays dirty
-                    # in memory and the next persist retries the rows
+                    # every pool its buffered notifications; its rows stay
+                    # dirty and are retried
                     log.exception('[%s] persist of pool %s/%s failed',
                                   self.instance_name, sid, name)
+                    self._retry_persist(sid, name)
 
         if not batch:
             return
