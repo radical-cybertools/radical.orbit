@@ -14,9 +14,7 @@ row-level upsert of the records that changed, in one transaction per
 :meth:`PoolStore.write`; the database is never rewritten whole, so the
 cost of a write does not grow with the pool's history.  Recovery reads the
 config, the pilots and the *live* tasks only; finished tasks stay on disk
-and are read back one at a time for a status query.  A pool's ``persist``
-mode (``full`` / ``pilots`` / ``none``, see :class:`PoolConfig`) decides
-which rows are written at all.
+and are read back one at a time for a status query.
 
 An older ``state.json`` (the whole-ledger JSON file this store replaces)
 is imported once when no database exists, and renamed to
@@ -361,12 +359,6 @@ def records_to(records: dict[str, Any]) -> dict[str, dict]:
 # Per-pool durable store
 # ---------------------------------------------------------------------------
 
-# Persistence modes (``PoolConfig.persist``).
-PERSIST_FULL   = 'full'      # config + pilots + tasks
-PERSIST_PILOTS = 'pilots'    # config + pilots; task rows are never written
-PERSIST_NONE   = 'none'      # no database; a restart forgets the pool
-PERSIST_MODES  = (PERSIST_FULL, PERSIST_PILOTS, PERSIST_NONE)
-
 DB_NAME     = 'state.db'
 LEGACY_NAME = 'state.json'
 
@@ -416,20 +408,9 @@ def task_from_row(record: str, task_dict: str | None) -> 'TaskRecord':
     return rec
 
 
-def pilot_row(rec: 'PilotRecord', mode: str = PERSIST_FULL) -> tuple:
-    '''Return the ``pilots`` row for *rec*.
-
-    In ``pilots`` mode no task is persisted, so the per-task counters are
-    not either: ``in_flight`` is written as 0 (recovery has no tasks to
-    hold the slots) and ``started_tasks`` only as "none / some", which is
-    all its reader (a never-used pilot's failure counts toward backoff)
-    needs.  The row then stays byte-identical across task traffic and the
-    store skips the write.
-    '''
+def pilot_row(rec: 'PilotRecord') -> tuple:
+    '''Return the ``pilots`` row for *rec*.'''
     record = {f.name: getattr(rec, f.name) for f in dataclasses.fields(rec)}
-    if mode == PERSIST_PILOTS:
-        record['in_flight']     = 0
-        record['started_tasks'] = min(rec.started_tasks, 1)
     return (rec.pid, rec.state, _dumps(record))
 
 
@@ -451,14 +432,10 @@ class PoolStore:
     (a late flush for a torn-down pool) is harmless.
     '''
 
-    def __init__(self, state_dir: str | Path,
-                 mode: str = PERSIST_FULL) -> None:
-        if mode not in (PERSIST_FULL, PERSIST_PILOTS):
-            raise ValueError(f'PoolStore: no store for persist mode {mode!r}')
+    def __init__(self, state_dir: str | Path) -> None:
         self._dir  = Path(state_dir)
         self._dir.mkdir(parents=True, exist_ok=True)
         self._path = self._dir / DB_NAME
-        self._mode = mode
         self._lock = threading.Lock()
         self._conn: sqlite3.Connection | None = None
 
@@ -466,11 +443,6 @@ class PoolStore:
     def path(self) -> Path:
         '''Return the backing ``state.db`` path.'''
         return self._path
-
-    @property
-    def mode(self) -> str:
-        '''Return this store's persist mode.'''
-        return self._mode
 
     # -- connection -------------------------------------------------------
 
@@ -563,17 +535,12 @@ class PoolStore:
         }
 
     def _migrate(self, legacy: Path) -> None:
-        '''Import a legacy ``state.json`` once, then rename it aside.
-
-        In ``pilots`` mode the task map is not imported; the live tasks of
-        the old file are lost exactly as a ``pilots`` restart loses them.
-        '''
+        '''Import a legacy ``state.json`` once, then rename it aside.'''
         payload = read_json(legacy, default=None)
         if not isinstance(payload, dict):
             return
         pilots = records_from(payload.get('pilots'), PilotRecord)
-        tasks  = records_from(payload.get('tasks'),  TaskRecord) \
-                 if self._mode == PERSIST_FULL else {}
+        tasks  = records_from(payload.get('tasks'),  TaskRecord)
         meta = {'owning_sid': payload.get('owning_sid', '')}
         if 'config' in payload:
             meta['config'] = payload['config']
@@ -591,13 +558,11 @@ class PoolStore:
               tasks: Iterable[TaskRecord] = ()) -> int:
         '''Upsert *meta* keys, *pilots* and *tasks* in one transaction.
 
-        Returns the number of rows written.  In ``pilots`` mode *tasks* is
-        ignored.
+        Returns the number of rows written.
         '''
         meta_rows  = [(k, _dumps(v)) for k, v in (meta or {}).items()]
-        pilot_rows = [pilot_row(p, self._mode) for p in pilots]
-        task_rows  = [task_row(t) for t in tasks] \
-                     if self._mode == PERSIST_FULL else []
+        pilot_rows = [pilot_row(p) for p in pilots]
+        task_rows  = [task_row(t) for t in tasks]
         n = len(meta_rows) + len(pilot_rows) + len(task_rows)
         if not n:
             return 0

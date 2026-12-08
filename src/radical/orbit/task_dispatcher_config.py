@@ -36,7 +36,6 @@ from dataclasses import dataclass, field, asdict
 from typing import Any
 
 from .task_dispatcher_match import satisfies
-from .task_dispatcher_state import PERSIST_FULL, PERSIST_MODES
 
 
 # Reserved pool name auto-materialised by the dispatcher when a session
@@ -202,20 +201,11 @@ class PoolConfig:
 
     Either way every runtime code path reads ``members`` only.
 
-    Durability (pool-level, either shape):
-
-    - ``persist`` -- what the pool's ``state.db`` keeps across a broker
-      restart: ``full`` (default; config, pilots and every task, so live
-      tasks are recovered and an old task's status stays queryable),
-      ``pilots`` (config and pilots only: the pool's pilots -- batch jobs
-      holding allocation -- are recovered, but no task row is ever written,
-      so tasks live or finished before a restart are forgotten and a client
-      must resubmit them), or ``none`` (no database at all: a restart
-      forgets the pool, its pilots included).
-    - ``task_history`` -- how many finished tasks the dispatcher keeps in
-      memory per pool (default 1000).  Older ones are dropped from memory
-      once their result has been delivered; in ``full`` mode a status query
-      for one still answers from the database.
+    Memory (pool-level, either shape): ``task_history`` -- how many
+    finished tasks the dispatcher keeps in memory per pool (default 1000).
+    Older ones are dropped from memory once their result has been
+    delivered; a status query for one still answers from the pool's
+    ``state.db``.
     '''
     name            : str                # unique within (name, endpoint_name) tuple
     queue           : str                # batch queue name
@@ -232,8 +222,7 @@ class PoolConfig:
     pool_class      : str  = ''          # '' = unclassified (legacy pools)
     members         : dict[str, PoolMember] = field(default_factory=dict)
     multi_member    : bool = False       # the declaration carried 'members'
-    # -- durability ----------------------------------------------------------
-    persist         : str  = 'full'      # 'full' | 'pilots' | 'none'
+    # -- memory --------------------------------------------------------------
     task_history    : int  = 1000        # finished tasks kept in memory
 
     def __post_init__(self) -> None:
@@ -443,12 +432,6 @@ def _parse_pool(d: Any, source: str, *,
         raise PoolConfigError(
             f"{source}: 'strategy_config' must be an object")
 
-    persist = d.get('persist', PERSIST_FULL)
-    if persist not in PERSIST_MODES:
-        raise PoolConfigError(
-            f"{source}: 'persist' must be one of "
-            f"{', '.join(PERSIST_MODES)} (got {persist!r})")
-
     task_history = d.get('task_history', 1000)
     if isinstance(task_history, bool) or not isinstance(task_history, int) \
             or task_history < 0:
@@ -464,7 +447,6 @@ def _parse_pool(d: Any, source: str, *,
         pool_class      = pool_class,
         members         = members,
         multi_member    = multi_member,
-        persist         = persist,
         task_history    = task_history,
     )
 

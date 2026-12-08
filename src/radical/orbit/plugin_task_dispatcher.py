@@ -71,7 +71,6 @@ from .task_dispatcher_match             import NO_MPI_BACKENDS
 from .task_dispatcher_state             import (
     PilotRecord, TaskRecord, PoolStore, node_hours,
     read_json, write_json_atomic, pilot_row,
-    PERSIST_FULL, PERSIST_PILOTS, PERSIST_NONE,
     PILOT_PENDING, PILOT_STARTING, PILOT_ACTIVE,
     PILOT_DONE, PILOT_FAILED, PILOT_LIVE_STATES, PILOT_ERROR_MAX,
     TASK_QUEUED, TASK_RUNNING, TASK_DONE, TASK_FAILED, TASK_CANCELED,
@@ -602,10 +601,10 @@ class PoolState:
 
     Distinct from :class:`PoolConfig`, which is the static declaration.
     :class:`PoolState` holds the live fleet, pending queue, and policy
-    instance, and persists them to the pool's ``state.db`` as far as its
-    ``persist`` mode asks (see :class:`PoolStore`).  Finished tasks beyond
-    ``config.task_history`` are dropped from memory after a persist;
-    :meth:`get_task` still finds them in the database in ``full`` mode.
+    instance, and persists them to the pool's ``state.db`` (see
+    :class:`PoolStore`).  Finished tasks beyond ``config.task_history`` are
+    dropped from memory after a persist; :meth:`get_task` still finds them
+    in the database.
 
     Concurrency model: all mutations happen from the plugin's asyncio event
     loop thread, so no in-state locking is needed.
@@ -624,25 +623,18 @@ class PoolState:
         state_dir.mkdir(parents=True, exist_ok=True)
         scratch_base.mkdir(parents=True, exist_ok=True)
 
-        # Per-pool SQLite store (none for ``persist: none``).  Recovery
-        # loads the pilots and the live tasks; finished tasks stay on disk.
-        self.store: PoolStore | None = None
-        self.pilots: dict[str, PilotRecord] = {}
-        self.tasks:  dict[str, TaskRecord]  = {}
-        if config.persist != PERSIST_NONE:
-            self.store  = PoolStore(state_dir, config.persist)
-            payload     = self.store.load()
-            self.pilots = payload['pilots']
-            self.tasks  = payload['tasks']
+        # Per-pool SQLite store.  Recovery loads the pilots and the live
+        # tasks; finished tasks stay on disk.
+        self.store   = PoolStore(state_dir)
+        payload      = self.store.load()
+        self.pilots: dict[str, PilotRecord] = payload['pilots']
+        self.tasks:  dict[str, TaskRecord]  = payload['tasks']
 
         # What the database last saw: the config, and each pilot's row
         # (pilots are few, so a changed one is found by comparing rows).
         self._saved_meta:   dict[str, Any] = {}
         self._saved_pilots: dict[str, tuple] = {
-            pid: pilot_row(p, config.persist) for pid, p in self.pilots.items()}
-
-        if config.persist == PERSIST_PILOTS:
-            self._forget_unpersisted_tasks()
+            pid: pilot_row(p) for pid, p in self.pilots.items()}
 
         # A pre-121 pilot record carries no size / endpoint snapshot:
         # backfill it once, here, from its member, so every later reader
@@ -776,34 +768,16 @@ class PoolState:
             log.warning('task_dispatcher: could not drop spool for %s: %s',
                         task_id, e)
 
-    def _forget_unpersisted_tasks(self) -> None:
-        '''``pilots`` mode recovery: no task survived the restart.
-
-        The database holds no task rows (a legacy ``state.json`` is imported
-        without its task map), so the recovered pilots hold no slots either:
-        their persisted ``in_flight`` is 0.  A task that was live before the
-        restart is unknown now, and a client must resubmit it -- the warning
-        below is the reason an operator gets.
-        '''
-        for p in self.pilots.values():
-            p.in_flight = 0
-        if self.pilots:
-            log.warning("task_dispatcher: pool %r (persist: pilots) recovered "
-                        "%d pilot(s) but no tasks: unfinished tasks of the "
-                        "previous run are forgotten and must be resubmitted",
-                        self.config.name, len(self.pilots))
-
     def get_task(self, task_id: str) -> TaskRecord | None:
-        '''Return one task's record: from memory, else (``full`` mode) from
-        the database -- a finished task dropped from memory.
+        '''Return one task's record: from memory, else from the database
+        -- a finished task dropped from memory.
 
         A record read back from the database is a detached copy: it is
         terminal, and every path that changes a terminal task replaces the
         record rather than mutating it.
         '''
         rec = self.tasks.get(task_id)
-        if rec is None and self.store is not None \
-                and self.store.mode == PERSIST_FULL:
+        if rec is None:
             rec = self.store.load_task(task_id)
         return rec
 
@@ -816,34 +790,30 @@ class PoolState:
         finished tasks beyond ``config.task_history`` are dropped from
         memory.  Returns the number of rows written.
         '''
-        written = 0
-        if self.store is not None:
-            mode = self.store.mode
-            meta = {'owning_sid': self.owning_sid,
-                    'config'    : self.config.to_dict()}
-            meta = {k: v for k, v in meta.items()
-                    if self._saved_meta.get(k) != v}
-            pilots = []
-            rows   = {}
-            for pid, p in self.pilots.items():
-                row = pilot_row(p, mode)
-                if self._saved_pilots.get(pid) != row:
-                    pilots.append(p)
-                    rows[pid] = row
-            tasks = [t for t in self.tasks.values() if t._dirty] \
-                    if mode == PERSIST_FULL else []
-            written = self.store.write(meta=meta, pilots=pilots, tasks=tasks)
-            self._saved_meta.update(meta)
-            self._saved_pilots.update(rows)
-            for t in tasks:
-                t._dirty = False
+        meta = {'owning_sid': self.owning_sid,
+                'config'    : self.config.to_dict()}
+        meta = {k: v for k, v in meta.items()
+                if self._saved_meta.get(k) != v}
+        pilots = []
+        rows   = {}
+        for pid, p in self.pilots.items():
+            row = pilot_row(p)
+            if self._saved_pilots.get(pid) != row:
+                pilots.append(p)
+                rows[pid] = row
+        tasks = [t for t in self.tasks.values() if t._dirty]
+        written = self.store.write(meta=meta, pilots=pilots, tasks=tasks)
+        self._saved_meta.update(meta)
+        self._saved_pilots.update(rows)
+        for t in tasks:
+            t._dirty = False
         self._evict_finished()
         return written
 
     def _evict_finished(self) -> None:
         '''Drop the oldest finished tasks beyond ``config.task_history``.
 
-        Runs after a persist, so (in ``full`` mode) every dropped record is
+        Runs after a persist, so every dropped record is
         already on disk, and after the task's terminal notification has been
         built, so its result is delivered.  A tenth of the cap as slack
         keeps the sort off the per-event path.
@@ -858,8 +828,7 @@ class PoolState:
 
     def close(self) -> None:
         '''Release per-pool resources: drop the whole input spool.'''
-        if self.store is not None:
-            self.store.close()
+        self.store.close()
         try:
             shutil.rmtree(self.state_dir / 'inputs')
         except FileNotFoundError:

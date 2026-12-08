@@ -301,32 +301,26 @@ session already owns.  Note the parser rejects an empty `pools` list, so a
 re-registration must carry the **full** list of the session's pools.
 Re-declaring a pool does **not** merge members; use the member routes.
 
-### Pool persistence: `persist` and `task_history`
+### Pool persistence and `task_history`
 
 Each pool keeps its state in one SQLite database,
 `<state_root>/<sid>/<pool>__<endpoint>/state.db` (WAL mode,
 `synchronous=FULL`: an acknowledged submit is on disk before the response,
 at the cost of one fsync per commit).  Every change is a row-level update;
 the database is never rewritten whole, so the cost of a submit or a
-completion does not grow with the pool's history.  Two pool-level fields,
-valid in both declaration shapes, control it:
+completion does not grow with the pool's history.  After a broker restart
+the pilots and the live (`QUEUED`/`RUNNING`) tasks are recovered.
+
+`task_history` (pool-level, both declaration shapes; default `1000`,
+`>= 0`) is how many finished tasks the dispatcher keeps in memory per
+pool; older ones are dropped once their result has been delivered.
+`GET task/{sid}/{task_id}` (and a resubmit of a `DONE` task) still answers
+for a dropped task, from the database.  The verbose pool summary's
+`recent_tasks` lists in-memory tasks only.
 
 ```json
-{"name": "twin", "persist": "pilots", "task_history": 1000, "...": "..."}
+{"name": "twin", "task_history": 1000, "...": "..."}
 ```
-
-| `persist` | Written | After a broker restart |
-|----|----|----|
-| `full` (default) | config, pilots, every task | pilots and live (`QUEUED`/`RUNNING`) tasks are recovered; a finished task's status stays queryable |
-| `pilots` | config, pilots | pilots (batch jobs holding allocation) are recovered; tasks are not, so a client resubmits unfinished ones |
-| `none` | nothing | the pool is forgotten, its pilots included |
-
-`task_history` (default `1000`, `>= 0`) is how many finished tasks the
-dispatcher keeps in memory per pool; older ones are dropped once their
-result has been delivered.  In `full` mode `GET task/{sid}/{task_id}` (and a
-resubmit of a `DONE` task) still answers for a dropped task, from the
-database; in the other modes such a task is unknown (`404`).  The verbose
-pool summary's `recent_tasks` lists in-memory tasks only.
 
 A `state.json` left by an older broker is imported into `state.db` once,
 on the first start that finds no database, and kept as

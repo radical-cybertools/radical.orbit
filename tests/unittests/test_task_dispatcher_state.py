@@ -15,8 +15,7 @@ import pytest
 
 from radical.orbit.task_dispatcher_state import (
     PilotRecord, TaskRecord, PoolStore,
-    read_json, write_json_atomic, pilot_row,
-    PERSIST_FULL, PERSIST_PILOTS, PERSIST_NONE,
+    read_json, write_json_atomic,
     record_from_dict, records_from, records_to,
     PILOT_PENDING, PILOT_STARTING, PILOT_ACTIVE, PILOT_DONE, PILOT_FAILED,
     PILOT_TERMINAL_STATES, PILOT_LIVE_STATES,
@@ -257,10 +256,6 @@ class TestPoolStore:
         assert payload['pilots'] == {} and payload['tasks'] == {}
         assert store.path == tmp_path / 'pool' / 'state.db'
 
-    def test_rejects_none_mode(self, tmp_path: Path):
-        with pytest.raises(ValueError):
-            PoolStore(tmp_path, PERSIST_NONE)
-
     def test_wal_and_full_sync(self, tmp_path: Path):
         store = PoolStore(tmp_path)
         store.write(meta={'config': {}})
@@ -306,21 +301,6 @@ class TestPoolStore:
         assert store.write() == 0
         assert store.write(meta={'a': 1}, pilots=[_pilot()],
                            tasks=[_task(), _task('t.2')]) == 4
-
-    def test_pilots_mode_writes_no_task_rows(self, tmp_path: Path):
-        store = PoolStore(tmp_path, PERSIST_PILOTS)
-        n = store.write(pilots=[_pilot(in_flight=3, started_tasks=7)],
-                        tasks=[_task(state=TASK_RUNNING)])
-        assert n == 1
-        assert store.count('tasks') == 0
-        pilot = store.load()['pilots']['p.1']
-        assert pilot.in_flight == 0 and pilot.started_tasks == 1
-
-    def test_pilot_row_ignores_task_counters_in_pilots_mode(self):
-        a = _pilot(in_flight=1, started_tasks=1)
-        b = _pilot(in_flight=4, started_tasks=9)
-        assert pilot_row(a, PERSIST_PILOTS) == pilot_row(b, PERSIST_PILOTS)
-        assert pilot_row(a, PERSIST_FULL)   != pilot_row(b, PERSIST_FULL)
 
     def test_reopens_after_close(self, tmp_path: Path):
         store = PoolStore(tmp_path)
@@ -385,17 +365,6 @@ class TestPoolStore:
         assert PoolStore(tmp_path).load()['config'] == {'name': 'db'}
         assert (tmp_path / 'state.json').exists()
 
-    def test_pilots_mode_migration_skips_tasks(self, tmp_path: Path):
-        write_json_atomic(tmp_path / 'state.json', {
-            'config': {'name': 'cpu'},
-            'pilots': records_to({'p.1': _pilot()}),
-            'tasks' : records_to({'t.1': _task(state=TASK_RUNNING)})})
-        store = PoolStore(tmp_path, PERSIST_PILOTS)
-        payload = store.load()
-        assert set(payload['pilots']) == {'p.1'}
-        assert payload['tasks'] == {}
-        assert store.count('tasks') == 0
-
 
 class TestTaskDirtyFlag:
 
@@ -419,7 +388,6 @@ class TestTaskDirtyFlag:
 # Capability-class record fields (plan 121 §3.3)
 # ---------------------------------------------------------------------------
 
-from dataclasses import asdict                                  # noqa: E402
 
 from radical.orbit.task_dispatcher_state import node_hours      # noqa: E402
 
