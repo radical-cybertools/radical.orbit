@@ -4324,7 +4324,15 @@ class PluginTaskDispatcher(Plugin):
     def _mark_dirty(self, pool_state: PoolState) -> None:
         '''Coalesce this pool's next ledger persist into the flush window.'''
         if self._notify_window <= 0:
-            pool_state.persist()
+            try:
+                pool_state.persist()
+            except Exception:
+                # as in _flush_rh: the caller's notification and drain must
+                # still run; the rows stay dirty and the next persist
+                # retries them
+                log.exception('[%s] persist of pool %s/%s failed',
+                              self.instance_name, pool_state.owning_sid,
+                              pool_state.config.name)
             return
         with self._rh_notify_lock:
             self._dirty_pools.add((pool_state.owning_sid,

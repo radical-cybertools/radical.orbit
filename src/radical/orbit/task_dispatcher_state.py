@@ -452,11 +452,15 @@ class PoolStore:
         if self._conn is None:
             conn = sqlite3.connect(str(self._path), isolation_level=None,
                                    check_same_thread=False)
-            conn.execute('PRAGMA journal_mode=DELETE')
-            conn.execute('PRAGMA synchronous=FULL')
-            conn.executescript(_SCHEMA)
-            conn.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)',
-                         ('schema', _SCHEMA_VERSION))
+            try:
+                conn.execute('PRAGMA journal_mode=DELETE')
+                conn.execute('PRAGMA synchronous=FULL')
+                conn.executescript(_SCHEMA)
+                conn.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)',
+                             ('schema', _SCHEMA_VERSION))
+            except BaseException:
+                conn.close()        # a retry must not leak a descriptor
+                raise
             self._conn = conn
         return self._conn
 
@@ -516,7 +520,10 @@ class PoolStore:
                             'config'    : json.loads(rows['config'])}
             except (sqlite3.Error, ValueError) as e:
                 log.warning('task_dispatcher: unreadable state %s: %s', db, e)
-                return None
+                # an import cut short before its schema commit: the legacy
+                # file is still the pool's state
+                if not (state_dir / LEGACY_NAME).is_file():
+                    return None
         payload = read_json(state_dir / LEGACY_NAME, default=None)
         if not isinstance(payload, dict) or 'config' not in payload:
             return None
@@ -539,9 +546,14 @@ class PoolStore:
                 self._migrate(legacy)
             return self._load()
         except sqlite3.DatabaseError as e:
-            # a damaged database must not keep the pool from ever being
-            # declared again: set it aside and start empty, as an
-            # unreadable state.json did
+            # A damaged file ('not a database', 'malformed': the base class
+            # itself) must not keep the pool from ever being declared
+            # again: set it aside and start empty, as an unreadable
+            # state.json did.  Anything else -- locked, I/O, read-only
+            # (OperationalError), bad legacy data (IntegrityError) -- is
+            # not damage, and the good file stays where it is.
+            if type(e) is not sqlite3.DatabaseError:
+                raise
             self._set_aside(e)
             return self._load()
 

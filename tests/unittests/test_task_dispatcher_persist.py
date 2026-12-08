@@ -231,6 +231,37 @@ class TestMigration:
         store.write(meta={'config': {'name': 'cpu'}})
         assert PoolStore(state_dir).load()['config'] == {'name': 'cpu'}
 
+    def test_a_locked_database_is_not_set_aside(self, tmp_path):
+        """'database is locked' is not damage: the error propagates and
+        the file stays."""
+        import sqlite3
+        state_dir = tmp_path / 'pool'
+        store = PoolStore(state_dir)
+        store.write(meta={'config': {'name': 'cpu'}})
+        store.close()
+        holder = sqlite3.connect(str(state_dir / 'state.db'),
+                                 isolation_level=None)
+        holder.execute('BEGIN EXCLUSIVE')
+        try:
+            other = PoolStore(state_dir)
+            with pytest.raises(sqlite3.OperationalError):
+                other.load()
+        finally:
+            holder.execute('ROLLBACK')
+            holder.close()
+        assert not any(p.name.startswith('state.db.corrupt-')
+                       for p in state_dir.iterdir())
+        assert PoolStore(state_dir).load()['config'] == {'name': 'cpu'}
+
+    def test_an_empty_database_beside_a_legacy_file_is_probed_legacy(
+            self, tmp_path):
+        state_dir = tmp_path / 'pool'
+        state_dir.mkdir()
+        write_json_atomic(state_dir / 'state.json', {
+            'owning_sid': _SID, 'config': {'name': 'cpu'}})
+        (state_dir / 'state.db').write_bytes(b'')       # no schema yet
+        assert PoolStore.read_header(state_dir)['config'] == {'name': 'cpu'}
+
     def test_a_late_write_after_close_keeps_no_connection(self, tmp_path):
         store = PoolStore(tmp_path / 'pool')
         store.write(tasks=[_task('t.1', TASK_QUEUED)])
