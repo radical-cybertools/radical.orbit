@@ -1036,6 +1036,10 @@ class PluginFederation(Plugin):
             'shared_fs'    : bool(member.shared_fs),
             'attributes'   : member.match_attributes(),
             'budget'       : dict(member.budget or {}),
+            # names the membership: a re-attach re-sends it, a new join
+            # sends a new one, and the dispatcher charges the member's
+            # budget only for the pilots of the current join
+            'joined_at'    : rec.joined_at or None,
         }
 
     def _class_pool_decls(self,

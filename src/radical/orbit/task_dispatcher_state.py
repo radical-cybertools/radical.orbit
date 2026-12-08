@@ -213,7 +213,8 @@ class TaskRecord:
 # ---------------------------------------------------------------------------
 
 def node_hours(pilots: Iterable[PilotRecord] | None,
-               now: float | None = None) -> float:
+               now: float | None = None,
+               since: float | None = None) -> float:
     '''Return the node-hours consumed by *pilots*, a list of :class:`PilotRecord`.
 
     Records, not ``asdict`` views: budget reads run per member per policy
@@ -228,6 +229,10 @@ def node_hours(pilots: Iterable[PilotRecord] | None,
 
     A record with no ``active_at`` is skipped entirely: a pilot that never
     reached ACTIVE consumed no allocation, and queue time is not charged.
+
+    *since* charges only the time from that instant on: a member's budget
+    is its current join's (``PoolMember.joined_at``), and a pilot's hours
+    before the join belong to an earlier membership.
 
     This lives here, not in the federation, because the dispatcher needs it
     for its own per-member summary and must not import a federation module.
@@ -251,6 +256,8 @@ def node_hours(pilots: Iterable[PilotRecord] | None,
         start = pilot.active_at
         if start is None:
             continue
+        if since is not None:
+            start = max(start, since)
         end = pilot.finished_at
         if end is None:
             end = now

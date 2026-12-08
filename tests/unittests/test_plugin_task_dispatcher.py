@@ -2986,6 +2986,123 @@ class TestClassPoolSummary:
         assert sum(m['node_hours_used'] for m in s['members']) == 0.0
         assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
 
+    # one hour of a 1-node pilot = 1 node-hour; joins are placed around it
+    T_END = round(time.time()) - 86400        # in the past: joins are checked
+
+    @classmethod
+    def _done_pilot(cls, ps, sid, pid='p.1', mid='m_x', end=None):
+        end = cls.T_END if end is None else end
+        ps.pilots[pid] = PilotRecord(
+            pid=pid, pool='fed', owning_sid=sid, size_key='d',
+            rhapsody_backend='concurrent', state=PILOT_DONE,
+            member_id=mid, nodes=1, cpus_per_node=4,
+            submitted_at=end - 3600, active_at=end - 3600, finished_at=end)
+        return ps.pilots[pid]
+
+    def _joined(self, tmp_path, joined_at=T_END - 7200, **member_kw):
+        plugin, client, sid = _class_session(tmp_path, members=[
+            _member('m_x', budget={'node_hours': 1.0}, joined_at=joined_at,
+                    **member_kw),
+            _member('m_y')])
+        return plugin, client, sid, _pool(plugin, sid, 'fed')
+
+    @staticmethod
+    def _remove(plugin, client, sid, mid='m_x'):
+        with patch.object(plugin, '_get_psij_client',
+                          new=AsyncMock(return_value=None)):
+            return client.request(
+                'DELETE', f'{plugin.namespace}/pool/{sid}/fed/members/{mid}',
+                json={})
+
+    @staticmethod
+    def _add(plugin, client, sid, joined_at, **member_kw):
+        body = _member('m_x', budget={'node_hours': 1.0}, **member_kw)
+        if joined_at is not None:
+            body['joined_at'] = joined_at
+        r = client.post(f'{plugin.namespace}/pool/{sid}/fed/members',
+                        json=body)
+        assert r.status_code == 200, r.text
+        return r.json()
+
+    def _left(self, ps):
+        return ps.member_budget_left('m_x', now=self.T_END + 60)
+
+    def test_a_rejoined_member_starts_with_its_new_budget(self, tmp_path):
+        """A new join declares a new budget; pilots that ended before it are
+        not charged against it, but are still listed and in the pool
+        total."""
+        plugin, client, sid, ps = self._joined(tmp_path)
+        self._done_pilot(ps, sid)
+        assert self._left(ps) == pytest.approx(0.0, abs=0.01)
+        self._remove(plugin, client, sid)
+        self._add(plugin, client, sid, joined_at=self.T_END + 30)
+        assert self._left(ps) == pytest.approx(1.0, abs=0.01)
+        assert len(ps.pilot_history('m_x')) == 1
+        s = plugin._summarize_pool(ps, verbose=True)
+        assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
+
+    def test_a_reattach_of_the_same_join_keeps_its_consumption(
+            self, tmp_path):
+        """The federation's detach and re-attach re-send the same join
+        time, also to a member it re-creates (also after an upgrade)."""
+        plugin, client, sid, ps = self._joined(tmp_path)
+        self._done_pilot(ps, sid)
+        self._remove(plugin, client, sid)
+        self._add(plugin, client, sid, joined_at=self.T_END - 7200)
+        assert self._left(ps) == pytest.approx(0.0, abs=0.01)
+
+    def test_a_member_without_joined_at_is_charged_every_pilot(
+            self, tmp_path):
+        plugin, client, sid, ps = self._joined(tmp_path, joined_at=None)
+        self._done_pilot(ps, sid, end=self.T_END - 86400)
+        self._done_pilot(ps, sid, pid='p.2')
+        assert self._left(ps) == pytest.approx(-1.0, abs=0.01)
+
+    def test_a_new_joined_at_in_place_is_a_new_join(self, tmp_path):
+        """A re-join whose earlier leave never reached the dispatcher; a
+        re-POST without the field keeps it."""
+        plugin, client, sid, ps = self._joined(tmp_path)
+        self._done_pilot(ps, sid)
+        out = self._add(plugin, client, sid, joined_at=self.T_END + 30)
+        assert out['updated'] is True
+        assert ps.member('m_x').joined_at == self.T_END + 30
+        assert self._left(ps) == pytest.approx(1.0, abs=0.01)
+        assert self._add(plugin, client, sid,
+                         joined_at=self.T_END + 30)['updated'] is False
+        assert self._add(plugin, client, sid,
+                         joined_at=None)['updated'] is False
+        assert ps.member('m_x').joined_at == self.T_END + 30
+        # a stale replay with the earlier join time keeps the membership
+        assert self._add(plugin, client, sid,
+                         joined_at=self.T_END - 7200)['updated'] is False
+        assert ps.member('m_x').joined_at == self.T_END + 30
+
+    def test_a_joined_at_in_the_future_is_refused(self, tmp_path):
+        plugin, client, sid, ps = self._joined(tmp_path)
+        r = client.post(f'{plugin.namespace}/pool/{sid}/fed/members',
+                        json=_member('m_y', joined_at=time.time() + 3600))
+        assert r.status_code == 400
+
+    def test_an_earlier_joins_live_pilot_is_charged_to_the_new_one(
+            self, tmp_path):
+        """A live pilot serves the membership now (adoption reuses it),
+        whatever join started it: charged for its time after the join,
+        also once it ends."""
+        plugin, client, sid, ps = self._joined(tmp_path)
+        old = self._done_pilot(ps, sid)
+        old.state, old.finished_at = PILOT_ACTIVE, None
+        self._remove(plugin, client, sid)
+        old.state, old.finished_at = PILOT_ACTIVE, None   # cancel pending
+        self._add(plugin, client, sid, joined_at=self.T_END - 1800)
+        assert ps.live_pilots_for('m_x') == [old]
+        # charged from the join on: half an hour, plus the minute to now
+        assert self._left(ps) == pytest.approx(0.483, abs=0.01)
+        old.state, old.finished_at = PILOT_DONE, self.T_END
+        assert self._left(ps) == pytest.approx(0.5, abs=0.01)
+        s = plugin._summarize_pool(ps, verbose=True)
+        m = next(x for x in s['members'] if x['member_id'] == 'm_x')
+        assert [p['pid'] for p in m['pilot_history']] == [old.pid]
+
 
 class TestPoolDetailSize:
     """The verbose pool view must fit a transport frame however large the

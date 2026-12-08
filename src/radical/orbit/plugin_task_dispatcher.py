@@ -719,7 +719,10 @@ class PoolState:
                            now: float | None = None) -> float | None:
         '''Return the member's remaining node-hours, or ``None`` if unbounded.
 
-        Consumption counts every one of the member's pilots, live included.
+        Consumption counts the member's pilots from its ``joined_at`` on (all
+        of their time for a member without one): a re-join starts from the
+        budget it declares, and a pilot that crosses the join is charged
+        for its time after it only.
         '''
         member = self.member(mid)
         if member is None:
@@ -727,7 +730,8 @@ class PoolState:
         total = (member.budget or {}).get('node_hours')
         if not total:
             return None
-        return total - node_hours(self.pilot_history(mid), now=now)
+        return total - node_hours(self.pilot_history(mid), now=now,
+                                  since=member.joined_at)
 
     def size_of(self, pilot: PilotRecord) -> PilotSize:
         '''Return the pilot's submit-time shape (backfilled at load).
@@ -932,9 +936,11 @@ class TaskDispatcherClient(PluginClient):
 
         Returns ``{pool, member, members, created, updated}``.  An identical
         re-POST is a ``created: False`` no-op, so a restart replay can just
-        re-declare everything; one differing only in ``pilot`` answers
-        ``updated: True`` and takes the new mode.  Anything else differing
-        (``end_time`` included) is a 409.
+        re-declare everything; one differing only in ``pilot`` and/or
+        ``joined_at`` answers ``updated: True`` and takes the new values (a
+        declaration without ``joined_at``, or with an earlier one, keeps
+        the existing value; one more than a minute in the future is a 400).
+        Anything else differing (``end_time`` included) is a 409.
         '''
         self._require_session()
         resp = self._http.post(
@@ -2018,7 +2024,7 @@ class PluginTaskDispatcher(Plugin):
         Body is one member declaration.  An **identical** re-POST is a
         ``200 {"created": false}`` no-op, which is what makes the
         federation's restart replay idempotent; one that differs **only** in
-        ``pilot`` updates it in place and answers
+        ``pilot`` and/or ``joined_at`` updates it in place and answers
         ``200 {"created": false, "updated": true}``; any other difference is
         a 409.  There is no other partial update: a member is replaced by
         removing and re-adding it.
@@ -2033,6 +2039,13 @@ class PluginTaskDispatcher(Plugin):
         any other change.  For ``submit`` -> ``endpoint`` ``parse_member``
         has already forced the new declaration's bounds to 1/1 before the
         comparison, so whatever bounds it declared never differ.
+
+        ``joined_at`` names the membership.  A later value replaces it in
+        place when nothing else differs (an upgraded federation's replay
+        adding it, a re-join with an identical declaration); the member's
+        budget is then charged from the new instant on.  A re-POST without
+        it, or with an earlier one (a stale replay), keeps the existing
+        value.  One more than a minute in the future is a 400.
 
         No pilot is submitted here — the next housekeeping tick applies
         the new member's ``min_pilots`` floor.  A member switched to
@@ -2059,12 +2072,20 @@ class PluginTaskDispatcher(Plugin):
         existing = ps.config.members.get(member.member_id)
         created  = existing is None
         if not created:
-            if self._member_fingerprint(replace(existing, pilot=member.pilot)) \
+            if existing.joined_at is not None and (
+                    member.joined_at is None
+                    or member.joined_at < existing.joined_at):
+                # no stamp, or a stale replay: the membership stays
+                member = replace(member, joined_at=existing.joined_at)
+            if self._member_fingerprint(
+                    replace(existing, pilot=member.pilot,
+                            joined_at=member.joined_at)) \
                     != self._member_fingerprint(member):
                 raise HTTPException(
                     status_code=409,
                     detail='member exists with a different declaration')
-            if existing.pilot == member.pilot:
+            if existing.pilot == member.pilot \
+                    and existing.joined_at == member.joined_at:
                 # everything else matched above: an identical re-POST
                 return {'pool'   : name,
                         'member' : asdict(existing),
@@ -2072,8 +2093,8 @@ class PluginTaskDispatcher(Plugin):
                         'created': False,
                         'updated': False}
 
-        # a new member, or only ``pilot`` differs: the new one holds from
-        # the next tick on
+        # a new member, or only ``pilot`` / ``joined_at`` differ: the new
+        # one holds from the next tick on
         ps.config.members[member.member_id] = member
         ps.config.reproject()
         ps.persist()
@@ -4571,7 +4592,7 @@ class PluginTaskDispatcher(Plugin):
         '''
         mine    = ps.live_pilots_for(m.member_id)
         history = ps.pilot_history(m.member_id)
-        used    = node_hours(history, now=now)
+        used    = node_hours(history, now=now, since=m.joined_at)
         health  = ps.policy.member_health(m.member_id)
         left    = [max(0.0, p.walltime_deadline - now) for p in mine
                    if p.walltime_deadline]

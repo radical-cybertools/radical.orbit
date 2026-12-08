@@ -336,6 +336,19 @@ so a GPU pilot on two different clusters can live in the same pool:
   member does not retro-fit running pilots.
 - `budget` is `{}` or `{"node_hours": <positive number>}` — allocations are
   per site, so budgets are per member.
+- `joined_at` (optional, a finite positive epoch) names the membership:
+  the budget is that join's, so it is charged for the member's pilot time
+  from `joined_at` on (a pilot that crosses the join, for its time after
+  it).  A re-join with a new `joined_at` therefore starts from the budget
+  it declares; a re-attach of the same membership re-sends the same value
+  and keeps its consumption.  A re-POST that differs only in a later
+  `joined_at` (or in `pilot`) updates the member in place; one without
+  `joined_at`, or with an earlier one, keeps the existing value; one more
+  than a minute in the future is a `400`.  Without it every pilot of the
+  member is charged.  Budget accounting only: `pilot_history`, liveness,
+  adoption and `max_pilots` see every pilot of the member.  The pool total
+  (`node_hours_used`) counts every pilot.  The federation sends its
+  resource's join time.
 - `shared_fs` says whether the broker host and the member see the same
   `scratch_base`.  When false the dispatcher never touches `scratch_base`
   locally; a task's inputs travel to the pilot through its own `staging`
