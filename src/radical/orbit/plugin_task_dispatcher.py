@@ -2253,9 +2253,10 @@ class PluginTaskDispatcher(Plugin):
                     ps, task, f'{_NO_MEMBER_SATISFIES}: {reason}')
 
         def _count(tids, state):
-            return sum(1 for tid in tids
-                       if (ps.tasks.get(tid) is not None
-                           and ps.tasks[tid].state == state))
+            # through the store: a task failed here may be out of memory
+            # already (``task_history``)
+            recs = (ps.get_task(tid) for tid in tids)
+            return sum(1 for r in recs if r is not None and r.state == state)
 
         failed   = _count(live,    TASK_FAILED)
         requeued = _count(touched, TASK_QUEUED)
@@ -2643,7 +2644,7 @@ class PluginTaskDispatcher(Plugin):
         decoded.
         '''
         if raw in self._endpoint_mode_tasks or any(
-                raw in ps.tasks
+                ps.get_task(raw) is not None
                 for ps in self._pool_states.get(sid, {}).values()):
             return raw
         return urllib.parse.unquote(raw)
@@ -3434,14 +3435,22 @@ class PluginTaskDispatcher(Plugin):
             # The endpoint outlives the record: no psij cancel kills the
             # tasks it still runs, so stop them there.  A uid still in
             # ``_uid_to_task`` is one rhapsody has not ended -- this also
-            # covers tasks a ``cancel_tasks`` removal already failed.
+            # covers tasks a ``cancel_tasks`` removal already failed, which
+            # may be out of memory by now (``task_history``): they are found
+            # from the mapping, through the store.
             # Finalize (re-queue) first: each cancel yields the loop, and a
             # CANCELED event landing on a still-RUNNING task would end it
             # instead of re-queueing it.  Per task: the rhapsody session is
             # shared.
-            uids = [t.rhapsody_uid for t in pool_state.tasks.values()
-                    if t.pilot_id == record.pid
-                    and t.rhapsody_uid in self._uid_to_task]
+            uids = []
+            here = (pool_state.owning_sid, pool_state.config.name)
+            for uid, (sid, pool, tid) in list(self._uid_to_task.items()):
+                if (sid, pool) != here:
+                    continue
+                t = pool_state.get_task(tid)
+                if t is not None and t.pilot_id == record.pid \
+                        and t.rhapsody_uid == uid:
+                    uids.append(uid)
             self._mark_pilot_done(pool_state, record, 'endpoint released')
             await self._cancel_rhapsody_tasks(record, uids)
             return

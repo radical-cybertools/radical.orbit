@@ -256,11 +256,12 @@ class TestPoolStore:
         assert payload['pilots'] == {} and payload['tasks'] == {}
         assert store.path == tmp_path / 'pool' / 'state.db'
 
-    def test_wal_and_full_sync(self, tmp_path: Path):
+    def test_rollback_journal_and_full_sync(self, tmp_path: Path):
         store = PoolStore(tmp_path)
         store.write(meta={'config': {}})
         db = store._db()
-        assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+        # no WAL: it does not work on network filesystems
+        assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'delete'
         assert db.execute('PRAGMA synchronous').fetchone()[0] == 2  # FULL
 
     def test_round_trip_live_tasks_only(self, tmp_path: Path):

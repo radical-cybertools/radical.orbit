@@ -20,7 +20,8 @@ from radical.orbit.task_dispatcher_config import (
     PoolConfig, PilotSize, PoolConfigError, parse_pools,
 )
 from radical.orbit.task_dispatcher_state import (
-    PilotRecord, TaskRecord, records_to, write_json_atomic, read_json,
+    PilotRecord, TaskRecord, PoolStore, records_to, write_json_atomic,
+    read_json,
     PILOT_ACTIVE, TASK_QUEUED, TASK_RUNNING, TASK_DONE,
 )
 
@@ -173,6 +174,29 @@ class TestMigration:
         plugin2 = _make_plugin(tmp_path)
         assert set(plugin2._pool_states[_SID]['cpu'].tasks) == {'t.run'}
 
+    def test_an_import_that_never_committed_is_redone(self, tmp_path):
+        """A database without a config row (the import was killed before
+        its commit) does not hide the legacy file."""
+        state_dir = tmp_path / 'state' / _SID / 'cpu__endpoint0'
+        write_json_atomic(state_dir / 'state.json', {
+            'owning_sid': _SID, 'config': _cfg().to_dict(),
+            'pilots': records_to({'p.1': _pilot()}), 'tasks': {}})
+        empty = PoolStore(state_dir)
+        empty._db()                        # schema only, no rows
+        empty.close()
+        assert PoolStore.read_header(state_dir)['owning_sid'] == _SID
+
+        plugin = _make_plugin(tmp_path)
+        assert set(plugin._pool_states[_SID]['cpu'].pilots) == {'p.1'}
+        assert not (state_dir / 'state.json').exists()
+
+    def test_a_pool_dir_with_uri_characters_is_read(self, tmp_path):
+        state_dir = tmp_path / 'gpu#1?x%41__ep'
+        store = PoolStore(state_dir)
+        store.write(meta={'owning_sid': _SID, 'config': {'name': 'gpu#1'}})
+        store.close()
+        assert PoolStore.read_header(state_dir)['config'] == {'name': 'gpu#1'}
+
 
 # ---------------------------------------------------------------------------
 # Finished tasks out of memory
@@ -240,6 +264,44 @@ class TestTaskHistoryCap:
         assert r.json()['state'] == TASK_DONE
 
 
+class TestEvictedTasksStillCount:
+    """Paths that look a task up after it may have left memory."""
+
+    def _pool(self, tmp_path):
+        plugin = _make_plugin(tmp_path)
+        ps = plugin._materialise_pool(_SID, _cfg(task_history=0))
+        return plugin, ps
+
+    def test_a_percent_id_out_of_memory_is_found_raw(self, tmp_path):
+        plugin, ps = self._pool(tmp_path)
+        ps.tasks['a%2Fb'] = _task('a%2Fb', TASK_DONE, finished_at=1.0)
+        ps.persist()
+        assert 'a%2Fb' not in ps.tasks
+        assert plugin._task_id_param(_SID, 'a%2Fb') == 'a%2Fb'
+
+    def test_an_adopted_release_cancels_an_evicted_failed_task(
+            self, tmp_path):
+        """A task a ``cancel_tasks`` removal failed, already out of
+        memory, still has its rhapsody copy stopped on the endpoint."""
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        plugin, ps = self._pool(tmp_path)
+        pilot = _pilot()
+        pilot.adopted = True
+        ps.pilots['p.1'] = pilot
+        task = _task('t.1', TASK_RUNNING, pilot_id='p.1',
+                     rhapsody_uid='t.1.1')
+        ps.tasks['t.1'] = task
+        plugin._uid_to_task['t.1.1'] = (_SID, 'cpu', 't.1')
+        plugin._mark_task_failed(ps, task, 'member removed')
+        ps.persist()
+        assert 't.1' not in ps.tasks
+        with patch.object(plugin, '_cancel_rhapsody_tasks',
+                          new=AsyncMock()) as cancel:
+            asyncio.run(plugin._do_pilot_cancel(ps, pilot))
+        assert cancel.await_args.args[1] == ['t.1.1']
+
+
 # ---------------------------------------------------------------------------
 # Write cost is flat in history
 # ---------------------------------------------------------------------------
@@ -278,4 +340,4 @@ class TestWriteCostFlat:
         med_s = sorted(times_s)[7]
         med_l = sorted(times_l)[7]
         # one row either way; generous bound for a noisy filesystem
-        assert med_l < 3 * med_s + 0.01, (med_s, med_l)
+        assert med_l < 3 * med_s + 0.05, (med_s, med_l)

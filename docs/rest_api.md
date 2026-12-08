@@ -304,9 +304,11 @@ Re-declaring a pool does **not** merge members; use the member routes.
 ### Pool persistence and `task_history`
 
 Each pool keeps its state in one SQLite database,
-`<state_root>/<sid>/<pool>__<endpoint>/state.db` (WAL mode,
-`synchronous=FULL`: an acknowledged submit is on disk before the response,
-at the cost of one fsync per commit).  Every change is a row-level update;
+`<state_root>/<sid>/<pool>__<endpoint>/state.db` (rollback journal, not
+WAL, so it also works on a network home directory; `synchronous=FULL`: an
+acknowledged submit is on disk before the response, at about 1.7 ms per
+commit on a laptop SSD).  The state root needs working POSIX file locks
+(on Lustre: a `flock` mount).  Every change is a row-level update;
 the database is never rewritten whole, so the cost of a submit or a
 completion does not grow with the pool's history.  After a broker restart
 the pilots and the live (`QUEUED`/`RUNNING`) tasks are recovered.

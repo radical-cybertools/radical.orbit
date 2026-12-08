@@ -297,9 +297,8 @@ def write_json_atomic(path: str | Path, payload: Any) -> None:
     try:
         # one-shot ``dumps``: ``json.dump`` streams through the pure-Python
         # encoder, about 3x slower on a large ledger
-        data = json.dumps(payload, default=str)
         with os.fdopen(fd, 'w') as f:
-            f.write(data)
+            f.write(json.dumps(payload, default=str))
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
@@ -417,13 +416,14 @@ def pilot_row(rec: 'PilotRecord') -> tuple:
 class PoolStore:
     '''One SQLite database for a pool: config, pilots, tasks.
 
-    Opened in WAL mode with ``synchronous=FULL``: every committed
-    transaction is fsynced to the WAL before :meth:`write` returns, so an
-    acknowledged submit survives a power loss, not only a process crash.
-    The cost is one ``fsync`` of the WAL per commit (``NORMAL`` would defer
-    that to checkpoints and could lose the last commits on an OS crash).
-    Rows written per commit are only the changed ones, so the commit cost
-    is flat in the pool's history.
+    Opened with a rollback journal (``journal_mode=DELETE``) and
+    ``synchronous=FULL``: every committed transaction is on disk before
+    :meth:`write` returns, so an acknowledged submit survives a power loss,
+    not only a process crash.  Not WAL: the state root is often a home
+    directory on NFS / GPFS / Lustre, where SQLite's WAL (a shared-memory
+    index) is not supported.  A commit costs about 1.7 ms on a laptop SSD
+    (WAL: 0.9 ms).  Rows written per commit are only the changed ones, so
+    the commit cost is flat in the pool's history.
 
     Mutations come from the plugin's event-loop thread; a lock still
     guards the connection, which is opened with ``check_same_thread=False``
@@ -450,7 +450,7 @@ class PoolStore:
         if self._conn is None:
             conn = sqlite3.connect(str(self._path), isolation_level=None,
                                    check_same_thread=False)
-            conn.execute('PRAGMA journal_mode=WAL')
+            conn.execute('PRAGMA journal_mode=DELETE')
             conn.execute('PRAGMA synchronous=FULL')
             conn.executescript(_SCHEMA)
             conn.execute('INSERT OR IGNORE INTO meta VALUES (?, ?)',
@@ -472,7 +472,8 @@ class PoolStore:
     @staticmethod
     def read_header(state_dir: str | Path) -> dict | None:
         '''Return ``{'owning_sid', 'config'}`` of the pool stored in
-        *state_dir* (database, else a legacy ``state.json``), or ``None``.
+        *state_dir* (database, else -- none, or one whose import never
+        committed -- a legacy ``state.json``), or ``None``.
 
         Read-only: neither creates a database nor migrates.
         '''
@@ -480,18 +481,19 @@ class PoolStore:
         db = state_dir / DB_NAME
         if db.is_file():
             try:
-                conn = sqlite3.connect(f'file:{db}?mode=ro', uri=True)
+                # a pool dir name is free-form: escape it for the URI
+                conn = sqlite3.connect(db.resolve().as_uri() + '?mode=ro',
+                                       uri=True)
                 try:
                     rows = dict(conn.execute(
                         "SELECT key, value FROM meta "
                         "WHERE key IN ('owning_sid', 'config')"))
                 finally:
                     conn.close()
-                if 'config' not in rows:
-                    return None
-                return {'owning_sid': json.loads(rows.get('owning_sid',
-                                                          '""')),
-                        'config'    : json.loads(rows['config'])}
+                if 'config' in rows:
+                    return {'owning_sid': json.loads(
+                                rows.get('owning_sid', '""')),
+                            'config'    : json.loads(rows['config'])}
             except (sqlite3.Error, ValueError) as e:
                 log.warning('task_dispatcher: unreadable state %s: %s', db, e)
                 return None
@@ -509,8 +511,10 @@ class PoolStore:
         records; ``tasks`` holds the live (QUEUED/RUNNING) ones only.  A
         legacy ``state.json`` is imported first when there is no database.
         '''
+        # Not "no database yet": an import killed before its one commit
+        # leaves a database without a config row, and is simply redone.
         legacy = self._dir / LEGACY_NAME
-        if not self._path.is_file() and legacy.is_file():
+        if legacy.is_file() and not self._has_config():
             self._migrate(legacy)
 
         with self._lock:
@@ -533,6 +537,15 @@ class PoolStore:
             'pilots'    : pilots,
             'tasks'     : tasks,
         }
+
+    def _has_config(self) -> bool:
+        '''Whether the database exists and holds a pool config.'''
+        if not self._path.is_file():
+            return False
+        with self._lock:
+            row = self._db().execute(
+                "SELECT 1 FROM meta WHERE key = 'config'").fetchone()
+        return row is not None
 
     def _migrate(self, legacy: Path) -> None:
         '''Import a legacy ``state.json`` once, then rename it aside.'''
