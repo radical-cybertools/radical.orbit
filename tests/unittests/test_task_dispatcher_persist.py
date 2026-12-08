@@ -274,8 +274,9 @@ class TestMigration:
         assert ps.store.load_task('t.1') is not None
 
     def test_a_submit_is_not_acked_when_its_persist_fails(self, tmp_path):
-        """The ack promises the task is on disk: a store error is a 503;
-        the task stays queued in memory and a resubmit attaches to it."""
+        """The ack promises the task is on disk: a store error is a 503
+        and the submit is taken back (it will not run); a resubmit tries
+        again."""
         from unittest.mock import patch
         plugin = _make_plugin(tmp_path)
         client = TestClient(plugin._app)
@@ -288,9 +289,32 @@ class TestMigration:
                           side_effect=OSError('disk full')):
             r = client.post(f'{plugin.namespace}/submit/{sid}', json=body)
         assert r.status_code == 503
-        assert ps.tasks['t.1'].state == TASK_QUEUED
+        assert 't.1' not in ps.tasks
         r = client.post(f'{plugin.namespace}/submit/{sid}', json=body)
         assert r.status_code == 200, r.text
+        assert ps.store.load_task('t.1').state == TASK_QUEUED
+
+    def test_a_store_read_error_on_submit_is_a_503(self, tmp_path):
+        """A miss could re-run a finished task that left memory."""
+        import sqlite3
+        from unittest.mock import patch
+        plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = client.post(f'{plugin.namespace}/register_session', json={
+            'pools': [_pool_dict(task_history=0)]}).json()['sid']
+        ps = plugin._pool_states[sid]['cpu']
+        ps.tasks['t.old'] = _task('t.old', TASK_DONE, finished_at=1.0)
+        ps.persist()
+        assert 't.old' not in ps.tasks
+        body = {'pool': 'cpu', 'task_id': 't.old', 'cmd': ['true'],
+                'cwd': '/tmp/t.old'}
+        with patch.object(ps.store, 'load_task',
+                          side_effect=sqlite3.OperationalError('locked')):
+            r = client.post(f'{plugin.namespace}/submit/{sid}', json=body)
+            assert r.status_code == 503
+            r = client.get(f'{plugin.namespace}/task/{sid}/t.old')
+            assert r.status_code == 503
+        assert 't.old' not in ps.tasks
 
     def test_a_stale_legacy_file_beside_an_import_is_set_aside(
             self, tmp_path):

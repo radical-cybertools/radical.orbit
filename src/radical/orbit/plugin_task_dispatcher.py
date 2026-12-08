@@ -788,7 +788,8 @@ class PoolState:
             log.warning('task_dispatcher: could not drop spool for %s: %s',
                         task_id, e)
 
-    def get_task(self, task_id: str) -> TaskRecord | None:
+    def get_task(self, task_id: str,
+                 strict: bool = False) -> TaskRecord | None:
         '''Return one task's record: from memory, else from the database
         -- a finished task dropped from memory.
 
@@ -801,14 +802,18 @@ class PoolState:
             try:
                 rec = self.store.load_task(task_id)
             except sqlite3.Error as e:
-                # a failing store reads as a miss, as it fails a persist
-                # without raising: the caller decides on memory alone
+                # *strict* (a client route): the error is raised, since a
+                # miss could re-run a finished task; else it reads as a
+                # miss, as a persist fails without raising
+                if strict:
+                    raise
                 log.warning('task_dispatcher: pool %s/%s: cannot read task '
                             '%s: %s', self.owning_sid, self.config.name,
                             task_id, e)
         return rec
 
-    def get_tasks(self, task_ids: list[str]) -> dict[str, TaskRecord]:
+    def get_tasks(self, task_ids: list[str],
+                  strict: bool = False) -> dict[str, TaskRecord]:
         '''Return the records of *task_ids* that exist, as :meth:`get_task`
         would, with one database query for all the misses.'''
         out    = {tid: self.tasks[tid] for tid in task_ids
@@ -818,6 +823,8 @@ class PoolState:
             try:
                 out.update(self.store.load_tasks(missed))
             except sqlite3.Error as e:
+                if strict:
+                    raise
                 log.warning('task_dispatcher: pool %s/%s: cannot read '
                             '%d task(s): %s', self.owning_sid,
                             self.config.name, len(missed), e)
@@ -2467,7 +2474,7 @@ class PluginTaskDispatcher(Plugin):
         #   DONE            → return cached (crash-recovery)
         #   RUNNING/QUEUED  → attach to existing wait (wrapper reconnect)
         #   FAILED/CANCELED → overwrite, re-execute (retry)
-        existing = pool_state.get_task(task_id)
+        existing = self._lookup(pool_state.get_task, task_id)
         if existing is not None:
             if existing.state == TASK_DONE:
                 log.info('[%s] task %s DONE cached; returning without '
@@ -2502,8 +2509,9 @@ class PluginTaskDispatcher(Plugin):
             submitted_at = now,
             arrival_ts   = now,
         )
+        undo = {task_id: pool_state.tasks.get(task_id)}
         pool_state.tasks[task_id] = record
-        self._persist_ack(pool_state)
+        self._persist_ack(pool_state, undo)
 
         self._dispatch_notify('task_status', self._task_dict(record))
 
@@ -2666,7 +2674,9 @@ class PluginTaskDispatcher(Plugin):
                 continue
             fresh = False
             # one lookup for the batch: a finished task may be on disk only
-            known = pool_state.get_tasks([str(td['uid']) for td, _ in tds])
+            known = self._lookup(pool_state.get_tasks,
+                                 [str(td['uid']) for td, _ in tds])
+            undo: dict[str, TaskRecord | None] = {}
             for td, req in tds:
                 uid = str(td['uid'])
 
@@ -2687,6 +2697,7 @@ class PluginTaskDispatcher(Plugin):
                 # silent no-op riding the wire.  The record gets the
                 # validated block (with any derived 'cores'), not the raw one.
                 td.pop('requirements', None)
+                undo.setdefault(uid, pool_state.tasks.get(uid))
                 pool_state.tasks[uid] = TaskRecord(
                     attempt      = existing.attempt if existing else 0,
                     task_id      = uid,
@@ -2704,7 +2715,10 @@ class PluginTaskDispatcher(Plugin):
                 fresh = True
 
             if fresh:
-                self._persist_ack(pool_state)  # once per pool, not per task
+                # once per pool, not per task.  A failure is a 503 for the
+                # whole batch; pools before this one are accepted, so a
+                # resubmit of the same uids attaches to them
+                self._persist_ack(pool_state, undo)
                 self._drain_pending(pool_state)
 
         return acks
@@ -2718,7 +2732,7 @@ class PluginTaskDispatcher(Plugin):
         # The session's own pool records first: another client's
         # endpoint-mode task with the same id must not shadow them.
         for ps in self._pool_states.get(sid, {}).values():
-            rec = ps.get_task(task_id)
+            rec = self._lookup(ps.get_task, task_id)
             if rec is not None:
                 return self._task_dict(rec)
 
@@ -2758,7 +2772,7 @@ class PluginTaskDispatcher(Plugin):
         decoded.
         '''
         if raw in self._endpoint_mode_tasks or any(
-                ps.get_task(raw) is not None
+                self._lookup(ps.get_task, raw) is not None
                 for ps in self._pool_states.get(sid, {}).values()):
             return raw
         return urllib.parse.unquote(raw)
@@ -2771,7 +2785,7 @@ class PluginTaskDispatcher(Plugin):
 
         # pool records first, as in _route_get_task
         for ps in self._pool_states.get(sid, {}).values():
-            rec = ps.get_task(task_id)
+            rec = self._lookup(ps.get_task, task_id)
             if rec is not None:
                 return await self._cancel_task(ps, rec)
 
@@ -4437,16 +4451,34 @@ class PluginTaskDispatcher(Plugin):
             self._schedule_rh_flush(self._notify_window)
 
     @staticmethod
-    def _persist_ack(pool_state: PoolState) -> None:
-        '''Persist before a submit is acknowledged: a store error is a 503
-        (the task stays queued in memory and the pool is retried; a
-        resubmit of the same id attaches to it).'''
+    def _persist_ack(pool_state: PoolState,
+                     undo: dict[str, TaskRecord | None]) -> None:
+        '''Persist before a submit is acknowledged.  On a store error the
+        submit's records are taken back (*undo* maps each task id to the
+        record it replaced, or ``None``) and the answer is a 503: the task
+        is not accepted, will not run, and a resubmit tries again.'''
         try:
             pool_state.persist(strict=True)
         except Exception as e:
+            for tid, prev in undo.items():
+                if prev is None:
+                    pool_state.tasks.pop(tid, None)
+                else:
+                    pool_state.tasks[tid] = prev
             raise HTTPException(
                 status_code=503,
                 detail=f'pool state not persisted: {e}') from e
+
+    @staticmethod
+    def _lookup(fn, arg):
+        '''Call a strict task lookup; a store read error is a 503 (a miss
+        could re-run a finished task, or 404 a known one).'''
+        try:
+            return fn(arg, strict=True)
+        except sqlite3.Error as e:
+            raise HTTPException(
+                status_code=503,
+                detail=f'pool state not readable: {e}') from e
 
     def _retry_persist(self, sid: str, name: str) -> None:
         '''Persist a pool whose persist failed again after
