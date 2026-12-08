@@ -190,6 +190,32 @@ class TestMigration:
         assert set(plugin._pool_states[_SID]['cpu'].pilots) == {'p.1'}
         assert not (state_dir / 'state.json').exists()
 
+    def test_a_commit_cut_short_does_not_hide_the_pool(self, tmp_path):
+        """A process killed mid-commit leaves a hot journal; the replay
+        probe rolls it back and still reads the committed header."""
+        import subprocess
+        import sys
+        state_dir = tmp_path / 'pool'
+        store = PoolStore(state_dir)
+        store.write(meta={'owning_sid': _SID, 'config': {'name': 'cpu'}})
+        store.close()
+        # spill a large uncommitted transaction into the db file, then die
+        code = (
+            "import os, sqlite3, sys\n"
+            "c = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+            "c.execute('PRAGMA journal_mode=DELETE')\n"
+            "c.execute('PRAGMA cache_size=1')\n"
+            "c.execute('BEGIN IMMEDIATE')\n"
+            "for i in range(2000):\n"
+            "    c.execute('INSERT OR REPLACE INTO meta VALUES (?, ?)',\n"
+            "              ('k%d' % i, 'x' * 1000))\n"
+            "os._exit(0)\n")
+        subprocess.run([sys.executable, '-I', '-c', code,
+                        str(state_dir / 'state.db')], check=True)
+        assert (state_dir / 'state.db-journal').is_file()
+        header = PoolStore.read_header(state_dir)
+        assert header is not None and header['config'] == {'name': 'cpu'}
+
     def test_a_pool_dir_with_uri_characters_is_read(self, tmp_path):
         state_dir = tmp_path / 'gpu#1?x%41__ep'
         store = PoolStore(state_dir)
@@ -311,9 +337,7 @@ class TestWriteCostFlat:
     def _one_mutation(self, ps):
         rec = ps.tasks['t.live']
         rec.state = TASK_RUNNING if rec.state == TASK_QUEUED else TASK_QUEUED
-        t0 = time.perf_counter()
-        n  = ps.persist()
-        return n, time.perf_counter() - t0
+        return ps.persist()
 
     def _pool_with_history(self, tmp_path, n):
         plugin = _make_plugin(tmp_path / str(n))
@@ -327,17 +351,15 @@ class TestWriteCostFlat:
         ps.persist()
         return ps
 
-    def test_rows_and_time_per_mutation_do_not_grow(self, tmp_path):
+    def test_rows_per_mutation_do_not_grow(self, tmp_path):
         small = self._pool_with_history(tmp_path, 100)
         large = self._pool_with_history(tmp_path, 5000)
         assert large.store.count('tasks') == 5001
         # the cap keeps memory bounded, whatever the history
         assert len(large.tasks) <= large.config.task_history + 101
 
-        rows_s, times_s = zip(*(self._one_mutation(small) for _ in range(15)))
-        rows_l, times_l = zip(*(self._one_mutation(large) for _ in range(15)))
-        assert set(rows_s) == set(rows_l) == {1}
-        med_s = sorted(times_s)[7]
-        med_l = sorted(times_l)[7]
-        # one row either way; generous bound for a noisy filesystem
-        assert med_l < 3 * med_s + 0.05, (med_s, med_l)
+        # one row either way: the write is flat in the history (a timing
+        # bound would only measure the runner's fsync latency)
+        rows_s = {self._one_mutation(small) for _ in range(15)}
+        rows_l = {self._one_mutation(large) for _ in range(15)}
+        assert rows_s == rows_l == {1}

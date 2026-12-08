@@ -475,15 +475,17 @@ class PoolStore:
         *state_dir* (database, else -- none, or one whose import never
         committed -- a legacy ``state.json``), or ``None``.
 
-        Read-only: neither creates a database nor migrates.
+        Neither creates a database nor migrates; an interrupted commit's
+        journal is rolled back, as any open of the store would.
         '''
         state_dir = Path(state_dir)
         db = state_dir / DB_NAME
         if db.is_file():
             try:
-                # a pool dir name is free-form: escape it for the URI
-                conn = sqlite3.connect(db.resolve().as_uri() + '?mode=ro',
-                                       uri=True)
+                # read-write, on the existing file only: a commit cut short
+                # leaves a hot journal, which a read-only connection cannot
+                # roll back (and the probe would skip the pool)
+                conn = sqlite3.connect(str(db))
                 try:
                     rows = dict(conn.execute(
                         "SELECT key, value FROM meta "
@@ -597,7 +599,10 @@ class PoolStore:
                         task_rows)
                 db.execute('COMMIT')
             except BaseException:
-                db.execute('ROLLBACK')
+                # sqlite may have rolled back already (disk full, I/O
+                # error): a second ROLLBACK would mask the cause
+                if db.in_transaction:
+                    db.execute('ROLLBACK')
                 raise
         return n
 

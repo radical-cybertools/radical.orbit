@@ -813,9 +813,10 @@ class PoolState:
     def _evict_finished(self) -> None:
         '''Drop the oldest finished tasks beyond ``config.task_history``.
 
-        Runs after a persist, so every dropped record is
-        already on disk, and after the task's terminal notification has been
-        built, so its result is delivered.  A tenth of the cap as slack
+        Runs after a persist, so every dropped record is already on disk.
+        With a zero notify window that persist runs inline, before the
+        task's terminal notification is built: the notification is built
+        from the task object, not looked up here.  A tenth of the cap as slack
         keeps the sort off the per-event path.
         '''
         cap      = self.config.task_history
