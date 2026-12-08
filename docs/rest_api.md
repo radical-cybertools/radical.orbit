@@ -434,9 +434,10 @@ directories are, after 30 idle days).  A long-lived pool's verbose summary
 therefore grows with its pilot count; `recent_tasks` stays capped at 50.
 
 `recent_tasks` (verbose view, also in `fleet/{sid}`) lists the 50 newest
-tasks as **summaries**: `task_id`, `pool`, `state`, `pilot_id`,
-`member_id`, `rhapsody_uid`, `priority`, `attempt`, `requeues`, the
-timestamps, `exit_code`, and `error` cut to 1024 characters
+tasks as **summaries**: `task_id`, `pool`, `owning_sid`, `state`,
+`pilot_id`, `member_id`, `rhapsody_uid`, `priority`, `attempt`,
+`requeues`, the timestamps, `exit_code`, `cwd_assigned`, and `error` (as a
+string) cut to 1024 characters
 (`error_truncated` says whether it was).  The fields that can be any size
 (`cmd`, `cwd`, `inputs`, `outputs`, `requirements`, `spooled`,
 `task_dict`) are left out, so each entry is small whatever the task

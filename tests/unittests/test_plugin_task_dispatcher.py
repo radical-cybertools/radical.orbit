@@ -2994,6 +2994,27 @@ class TestPoolDetailSize:
         assert by_id['t.1']['error'] is None
         assert by_id['t.1']['error_truncated'] is False
 
+    def test_non_string_error_is_rendered(self, tmp_path):
+        """The child's frame decides ``error``'s type; the view must not
+        fail on a number or a dict."""
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _session_with_cpu(client, plugin, sid='A')
+        ps  = _pool(plugin, sid, 'cpu')
+        ps.tasks['t.0'] = TaskRecord(
+            task_id='t.0', pool='cpu', owning_sid=sid, cmd=['true'],
+            cwd='/s', state=TASK_FAILED, error=42)
+        ps.tasks['t.1'] = TaskRecord(
+            task_id='t.1', pool='cpu', owning_sid=sid, cmd=['true'],
+            cwd='/s', state=TASK_FAILED, arrival_ts=1.0,
+            error={'msg': 'x' * 2000})
+        r = client.get(f'{plugin.namespace}/pool/{sid}/cpu')
+        assert r.status_code == 200, r.text
+        by_id = {t['task_id']: t for t in r.json()['recent_tasks']}
+        assert by_id['t.0']['error'] == '42'
+        assert len(by_id['t.1']['error']) == 1024
+        assert by_id['t.1']['error_truncated'] is True
+
     def test_fleet_with_many_pools_is_bounded(self, tmp_path):
         _, plugin = _make_plugin(tmp_path)
         client = TestClient(plugin._app)

@@ -184,10 +184,11 @@ _MAX_INPUTS_BYTES = 8 * 1024 * 1024      # per submit
 # characters, so each entry is small whatever the task carries.
 _RECENT_TASKS        = 50
 TASK_ERROR_VIEW_MAX  = 1024
-_TASK_SUMMARY_FIELDS = ('task_id', 'pool', 'state', 'pilot_id', 'member_id',
-                        'rhapsody_uid', 'priority', 'attempt', 'requeues',
-                        'submitted_at', 'started_at', 'finished_at',
-                        'arrival_ts', 'exit_code')
+_TASK_SUMMARY_FIELDS = ('task_id', 'pool', 'owning_sid', 'state', 'pilot_id',
+                        'member_id', 'rhapsody_uid', 'priority', 'attempt',
+                        'requeues', 'submitted_at', 'started_at',
+                        'finished_at', 'arrival_ts', 'exit_code',
+                        'cwd_assigned')
 
 # Marker file ``put`` to a non-shared member when a task carries no inputs,
 # purely to create its cwd there: the staging plugin offers put/get/list
@@ -4431,7 +4432,8 @@ class PluginTaskDispatcher(Plugin):
         ``error_truncated``); ``task/{sid}/{task_id}`` has the full record.
         '''
         view  = {k: getattr(task, k) for k in _TASK_SUMMARY_FIELDS}
-        error = task.error
+        # the child's frame decides the type: not always a string
+        error = None if task.error is None else str(task.error)
         cut   = bool(error) and len(error) > TASK_ERROR_VIEW_MAX
         view['error']           = error[:TASK_ERROR_VIEW_MAX] if cut else error
         view['error_truncated'] = cut
