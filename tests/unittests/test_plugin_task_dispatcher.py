@@ -2431,12 +2431,69 @@ class TestCwdAtDispatch:
         assert r.status_code == 400
         assert r.json()['detail'] == "submit requires 'task_id', 'cmd', 'cwd'"
 
-    def test_rhapsody_dialect_still_requires_a_cwd(self, tmp_path):
+    def test_an_executable_dialect_task_still_requires_a_cwd(
+            self, tmp_path):
         plugin, client, sid = _class_session(tmp_path)
         r = client.post(f'{plugin.namespace}/submit_rh/{sid}', json={
-            'tasks': [{'uid': 't.1', 'pool': 'fed'}]})
+            'tasks': [{'uid': 't.1', 'pool': 'fed',
+                       'executable': 'sim', 'arguments': ['-o', 'out']}]})
         assert r.status_code == 400
         assert 'cwd' in r.json()['detail']
+        r = client.post(f'{plugin.namespace}/submit_rh/{sid}', json={
+            'tasks': [{'uid': 't.2', 'pool': 'fed', 'cwd': '/s/t.2',
+                       'executable': 'sim'}]})
+        assert r.status_code == 200, r.text
+        # a null 'function' key does not make it a function task
+        r = client.post(f'{plugin.namespace}/submit_rh/{sid}', json={
+            'tasks': [{'uid': 't.3', 'pool': 'fed', 'executable': 'sim',
+                       'function': None}]})
+        assert r.status_code == 400
+        # a prompt task needs none
+        r = client.post(f'{plugin.namespace}/submit_rh/{sid}', json={
+            'tasks': [{'uid': 't.5', 'pool': 'fed', 'prompt': 'hi'}]})
+        assert r.status_code == 200, r.text
+
+    def test_rhapsody_dialect_without_cwd_runs_in_a_class_pool(
+            self, tmp_path):
+        """A function task carries no cwd; it is accepted, dispatched, and
+        forwarded without one -- as in a single-member pool."""
+        plugin, client, sid = _class_session(tmp_path)
+        ps = _pool(plugin, sid, 'fed')
+        pilot = ps.pilots['p.1'] = PilotRecord(
+            pid='p.1', pool='fed', owning_sid=sid, size_key='d',
+            rhapsody_backend='concurrent', state=PILOT_ACTIVE,
+            member_id='m_x', attributes={'software': ['x']}, nodes=1,
+            cpus_per_node=4, child_endpoint_name='fed_m_x_p.1', capacity=4)
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(return_value=[])
+
+        async def drive(tc):
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)), \
+                 patch.object(ps.policy, 'pick_dispatch',
+                              side_effect=lambda _ps: next(
+                                  ((t, pilot) for t in _ps.pending_queue()),
+                                  None)):
+                r = await asyncio.to_thread(
+                    tc.post, f'{plugin.namespace}/submit_rh/{sid}',
+                    json={'tasks': [_dialect_td('t.1', pool='fed')]})
+                for _ in range(500):            # up to 5 s on a slow runner
+                    if rh.submit_tasks.called:
+                        break
+                    await asyncio.sleep(0.01)
+                return r
+
+        # one portal loop for the whole test: the dispatch task the submit
+        # creates on it must outlive the request
+        with TestClient(plugin._app) as tc:
+            r = asyncio.run(drive(tc))
+        assert r.status_code == 200, r.text
+        assert r.json() == [{'uid': 't.1', 'state': TASK_QUEUED}]
+        assert ps.tasks['t.1'].state == TASK_RUNNING
+        assert rh.submit_tasks.called, 'the dispatch never reached submit'
+        sent = rh.submit_tasks.call_args.args[0]
+        assert [d['uid'] for d in sent] == [ps.tasks['t.1'].rhapsody_uid]
+        assert 'cwd' not in sent[0]
 
     def test_explicit_cwd_refused_with_a_non_shared_member(self, tmp_path):
         plugin, client, sid = _class_session(tmp_path, members=[
@@ -5222,3 +5279,166 @@ class TestEndedChildSession:
         assert plugin._child_sids_loaded == frozenset()
         _, plugin2 = _make_plugin(tmp_path, broker_caller=caller)
         assert plugin2._child_sids_loaded == {'ep_c|concurrent'}
+
+
+class TestLateOutcomeOfALostPilot:
+    """A task dispatched to pilot A just before A dies hangs in A's submit;
+    the loss re-queues it and pilot B picks it up (a new attempt, so a new
+    rhapsody uid).  Whatever A reports afterwards -- the submit's late
+    error, a stale terminal event -- belongs to the dead attempt and must
+    not touch the live one on B.  (Regression tests ported from the
+    paper/dtaas fix e27ed1b; devel covers the scenario with per-attempt
+    uids -- ``<task>.<sid>.<attempt>`` for these dialect tasks -- and
+    ``_owned_by``.)"""
+
+    def _setup(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        plugin._materialise_pool('A', _make_pool_cfg())
+        ps = _pool(plugin, 'A', 'cpu')
+        pilots = {}
+        for p in ('a', 'b'):
+            pilots[p] = ps.pilots[f'p.{p}'] = PilotRecord(
+                pid=f'p.{p}', pool='cpu', owning_sid='A', size_key='s',
+                rhapsody_backend='concurrent', state=PILOT_ACTIVE,
+                child_endpoint_name=f'endpoint0_p.{p}', capacity=4)
+        td = _dialect_td('t.1')
+        td.pop('pool')
+        task = ps.tasks['t.1'] = TaskRecord(
+            task_id='t.1', pool='cpu', owning_sid='A', cmd=[], cwd='',
+            task_dict=td, state=TASK_QUEUED)
+        plugin._dispatch_notify = lambda t, d: None
+        return plugin, ps, task, pilots['a'], pilots['b']
+
+    def _requeue_during_hung_submit(self, tmp_path):
+        """Dispatch to A, lose A while its submit hangs, re-dispatch to B,
+        then let A's submit fail late (the HTTP 504 of the laptop run)."""
+        plugin, ps, task, pa, pb = self._setup(tmp_path)
+        entered, release = threading.Event(), threading.Event()
+
+        sent_a = []
+
+        def submit_a(dicts):
+            sent_a.extend(d['uid'] for d in dicts)
+            entered.set()
+            assert release.wait(5)
+            raise RuntimeError('HTTP 504: gateway timeout')
+
+        rh = {'endpoint0_p.a': MagicMock(), 'endpoint0_p.b': MagicMock()}
+        rh['endpoint0_p.a'].submit_tasks = MagicMock(side_effect=submit_a)
+        rh['endpoint0_p.b'].submit_tasks = MagicMock(return_value=[])
+
+        async def get_rh(ce, backend=None, **kw):
+            return rh[ce]
+
+        async def drive():
+            with patch.object(plugin, '_get_rhapsody_client', new=get_rh):
+                assert plugin._claim(ps, task, pa)
+                hung = asyncio.create_task(
+                    plugin._do_rhapsody_submit(ps, [task], pa))
+                try:
+                    assert await asyncio.to_thread(entered.wait, 5)
+
+                    plugin._mark_pilot_failed(ps, pa, 'child endpoint lost')
+                    assert task.state == TASK_QUEUED
+
+                    with patch.object(ps.policy, 'pick_dispatch',
+                                      side_effect=[(task, pb), None]):
+                        plugin._drain_pending(ps)
+                        for _ in range(500):        # up to 5 s
+                            if rh['endpoint0_p.b'].submit_tasks.called:
+                                break
+                            await asyncio.sleep(0.01)
+                    rh['endpoint0_p.b'].submit_tasks.assert_called_once()
+                finally:
+                    # an early failure must not leave A's submit hanging
+                    release.set()
+                    await hung
+
+        asyncio.run(drive())
+        # a flush scheduled on that loop died with it: settle it here, so
+        # later events on this plugin are not buffered behind a stuck flag
+        plugin._flush_rh()
+        return plugin, ps, task, pa, pb, sent_a[0]
+
+    def test_late_submit_error_leaves_the_requeued_task_alive(self, tmp_path):
+        plugin, ps, task, pa, pb, uid_a = \
+            self._requeue_during_hung_submit(tmp_path)
+        assert task.state    == TASK_RUNNING
+        assert task.pilot_id == 'p.b'
+        assert task.error is None
+        assert task.requeues == 1
+        # B's mapping survived, so B's completion still reaches the task
+        uid_b = task.rhapsody_uid
+        assert uid_b != uid_a
+        assert plugin._uid_to_task[uid_b] == ('A', 'cpu', 't.1')
+        assert pb.in_flight == 1
+        plugin._on_event({
+            'plugin': 'rhapsody', 'topic': 'task_status',
+            'src'   : 'endpoint0_p.b',
+            'data'  : {'uid': uid_b, 'state': 'DONE', 'exit_code': 0}})
+        assert task.state == TASK_DONE
+        assert pb.in_flight == 0
+
+    def test_stale_terminal_event_from_the_old_pilot_is_dropped(
+            self, tmp_path):
+        plugin, ps, task, pa, pb, uid_a = \
+            self._requeue_during_hung_submit(tmp_path)
+        plugin._on_event({
+            'plugin': 'rhapsody', 'topic': 'task_status',
+            'src'   : 'endpoint0_p.a',
+            'data'  : {'uid': uid_a, 'state': 'CANCELED'}})
+        assert task.state == TASK_RUNNING
+        assert task.rhapsody_uid in plugin._uid_to_task
+
+    def test_submit_error_on_the_bound_pilot_still_fails(self, tmp_path):
+        plugin, ps, task, pa, pb = self._setup(tmp_path)
+        rh = MagicMock()
+        rh.submit_tasks = MagicMock(side_effect=RuntimeError('boom'))
+
+        async def drive():
+            with patch.object(plugin, '_get_rhapsody_client',
+                              new=AsyncMock(return_value=rh)):
+                assert plugin._claim(ps, task, pa)
+                await plugin._do_rhapsody_submit(ps, [task], pa)
+
+        asyncio.run(drive())
+        assert task.state == TASK_FAILED
+        assert not plugin._uid_to_task
+
+    def test_requeued_before_submit_is_not_sent_to_the_dead_pilot(
+            self, tmp_path):
+        """The loss lands while the dispatch still awaits its client."""
+        plugin, ps, task, pa, pb = self._setup(tmp_path)
+        rh = MagicMock()
+
+        async def get_rh(ce, backend=None, **kw):
+            plugin._mark_pilot_failed(ps, pa, 'child endpoint lost')
+            return rh
+
+        async def drive():
+            with patch.object(plugin, '_get_rhapsody_client', new=get_rh):
+                assert plugin._claim(ps, task, pa)
+                await plugin._do_rhapsody_submit(ps, [task], pa)
+
+        asyncio.run(drive())
+        rh.submit_tasks.assert_not_called()
+        assert task.state == TASK_QUEUED
+        assert not plugin._uid_to_task
+
+    def test_cancel_ends_the_record_before_the_pilot_cancel(self, tmp_path):
+        plugin, ps, task, pa, pb = self._setup(tmp_path)
+        task.state, task.pilot_id, task.rhapsody_uid = \
+            TASK_RUNNING, 'p.a', 't.1.A.1'
+        seen = []
+
+        async def cancel(pilot, uids):
+            seen.append(task.state)
+
+        async def drive():
+            with patch.object(plugin, '_cancel_rhapsody_tasks', new=cancel):
+                await plugin._cancel_task(ps, task)
+
+        asyncio.run(drive())
+        # a pilot loss during the cancel must find a terminal task
+        assert seen == [TASK_CANCELED]
+        assert task.state == TASK_CANCELED
