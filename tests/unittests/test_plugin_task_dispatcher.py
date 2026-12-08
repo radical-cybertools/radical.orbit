@@ -2465,6 +2465,7 @@ class TestCwdAtDispatch:
         assert r.status_code == 200, r.text
         assert r.json() == [{'uid': 't.1', 'state': TASK_QUEUED}]
         assert ps.tasks['t.1'].state == TASK_RUNNING
+        assert rh.submit_tasks.called, 'the dispatch never reached submit'
         sent = rh.submit_tasks.call_args.args[0]
         assert [d['uid'] for d in sent] == [ps.tasks['t.1'].rhapsody_uid]
         assert 'cwd' not in sent[0]
@@ -5136,7 +5137,8 @@ class TestLateOutcomeOfALostPilot:
     error, a stale terminal event -- belongs to the dead attempt and must
     not touch the live one on B.  (Regression tests ported from the
     paper/dtaas fix e27ed1b; devel covers the scenario with per-attempt
-    uids and ``_owned_by``.)"""
+    uids -- ``<task>.<sid>.<attempt>`` for these dialect tasks -- and
+    ``_owned_by``.)"""
 
     def _setup(self, tmp_path):
         _, plugin = _make_plugin(tmp_path)
@@ -5200,6 +5202,9 @@ class TestLateOutcomeOfALostPilot:
                 await hung
 
         asyncio.run(drive())
+        # a flush scheduled on that loop died with it: settle it here, so
+        # later events on this plugin are not buffered behind a stuck flag
+        plugin._flush_rh()
         plugin._test_uid_a = sent_a[0]
         return plugin, ps, task, pa, pb
 
@@ -5269,7 +5274,7 @@ class TestLateOutcomeOfALostPilot:
     def test_cancel_ends_the_record_before_the_pilot_cancel(self, tmp_path):
         plugin, ps, task, pa, pb = self._setup(tmp_path)
         task.state, task.pilot_id, task.rhapsody_uid = \
-            TASK_RUNNING, 'p.a', 't.1.A'
+            TASK_RUNNING, 'p.a', 't.1.A.1'
         seen = []
 
         async def cancel(pilot, uids):
