@@ -30,6 +30,7 @@ keeps its nine scalar fields and gains exactly one **implicit** member
 only ever reads ``config.members``: one shape at runtime, two on the wire.
 '''
 
+import math
 import re
 
 from dataclasses import dataclass, field, asdict
@@ -146,7 +147,8 @@ class PoolMember:
     the pilots stamped with the same ``joined_at`` (and for unstamped ones,
     which predate the stamp).  A re-attach of the same membership re-sends
     the same value; ``None`` (a member declared without one) charges every
-    pilot of the member, as before.
+    pilot of the member, as before.  Budget accounting only: liveness,
+    adoption and pilot bounds see every pilot of the member.
     '''
     member_id     : str                     # unique within the pool; MEMBER_RE
     endpoint_name : str                     # required — no auto-pick for members
@@ -635,7 +637,8 @@ def parse_member(d: Any, source: str, *, pool_name: str) -> PoolMember:
     joined_at = d.get('joined_at')
     if joined_at is not None:
         if isinstance(joined_at, bool) or \
-                not isinstance(joined_at, (int, float)) or joined_at <= 0:
+                not isinstance(joined_at, (int, float)) or \
+                not math.isfinite(joined_at) or joined_at <= 0:
             raise PoolConfigError(
                 f"{source}: 'joined_at' must be a positive epoch or null, "
                 f"got {joined_at!r}")

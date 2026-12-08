@@ -425,7 +425,8 @@ class TestPilotMode:
                            )['fed-gpu'].members['perlmutter'].joined_at \
             is None
 
-    @pytest.mark.parametrize('bad', [0, -1, 'x', True])
+    @pytest.mark.parametrize('bad', [0, -1, 'x', True, float('nan'),
+                                     float('inf')])
     def test_a_bad_joined_at_is_refused(self, bad):
         with pytest.raises(PoolConfigError, match="'joined_at'"):
             parse_pools(_class_pool_dict(members=[

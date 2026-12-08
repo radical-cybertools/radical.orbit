@@ -2991,17 +2991,23 @@ class TestClassPoolSummary:
         self._done_pilot(ps, sid, joined_at=None)
         assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
 
-    def test_a_restamp_in_place_starts_a_new_join(self, tmp_path):
-        """A re-POST that differs only in ``joined_at`` updates in place."""
-        plugin, client, sid, ps = self._joined(tmp_path)
-        self._done_pilot(ps, sid, joined_at=1000.0)
-        out = self._add(plugin, client, sid, joined_at=2000.0)
+    def test_a_stamp_is_added_in_place_but_not_changed(self, tmp_path):
+        """A member declared without a stamp takes one in place (an upgraded
+        federation's replay); a different stamp is a new membership and
+        must go through a removal."""
+        plugin, client, sid, ps = self._joined(tmp_path, joined_at=None)
+        self._done_pilot(ps, sid, joined_at=None)
+        out = self._add(plugin, client, sid, joined_at=1000.0)
         assert out['updated'] is True
-        assert ps.member('m_x').joined_at == 2000.0
-        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
-        # an identical re-POST stays a no-op
+        assert ps.member('m_x').joined_at == 1000.0
+        # the unstamped pilot keeps counting
+        assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
         assert self._add(plugin, client, sid,
-                         joined_at=2000.0)['updated'] is False
+                         joined_at=1000.0)['updated'] is False
+        r = client.post(f'{plugin.namespace}/pool/{sid}/fed/members',
+                        json=_member('m_x', budget={'node_hours': 1.0},
+                                     joined_at=2000.0))
+        assert r.status_code == 409
 
     def test_a_new_pilot_is_stamped_with_its_join(self, tmp_path):
         plugin, client, sid, ps = self._joined(tmp_path, pilot='endpoint')
@@ -3010,51 +3016,19 @@ class TestClassPoolSummary:
             pid = plugin._submit_pilot(ps, None, member_id='m_x')
         assert ps.pilots[pid].member_joined_at == 1000.0
 
-    def _rejoin_with_live_old_pilot(self, tmp_path, **member_kw):
-        """Remove m_x while its pilot's cancel is still pending, re-join."""
-        plugin, client, sid, ps = self._joined(tmp_path, **member_kw)
+    def test_an_old_joins_live_pilot_is_not_charged_to_the_new_one(
+            self, tmp_path):
+        """Budget only: the old join's pilot, still live while its cancel
+        runs, is not charged to the new join, and stays the member's for
+        liveness and adoption as before."""
+        plugin, client, sid, ps = self._joined(tmp_path)
         old = self._done_pilot(ps, sid, joined_at=1000.0)
         old.state, old.finished_at = PILOT_ACTIVE, None
-        old.child_endpoint_name = 'ep_m_x'
-        assert ps.live_pilots_for('m_x') == [old]
         self._remove(plugin, client, sid)
         old.state, old.finished_at = PILOT_ACTIVE, None   # cancel pending
-        self._add(plugin, client, sid, joined_at=2000.0, **member_kw)
-        return plugin, client, sid, ps, old
-
-    def test_a_rejoined_member_ignores_its_old_live_pilot(self, tmp_path):
-        """The old join's pilot, still live, is neither the member's nor
-        reopened; the pool still lists it as live."""
-        plugin, client, sid, ps, old = \
-            self._rejoin_with_live_old_pilot(tmp_path)
-        assert ps.live_pilots_for('m_x') == []
-        assert old in ps.live_pilots()
+        self._add(plugin, client, sid, joined_at=2000.0)
         assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
-        assert not old.accepting_new_tasks
-        plugin._unpause(ps, old)
-        assert not old.accepting_new_tasks
-
-    def test_a_rejoin_does_not_adopt_beside_the_old_live_pilot(
-            self, tmp_path):
-        """The adopt guard still sees the old pilot holding the endpoint:
-        no second record for the same child endpoint."""
-        plugin, client, sid, ps, old = self._rejoin_with_live_old_pilot(
-            tmp_path, pilot='endpoint')
-        n = len(ps.pilots)
-        assert plugin._submit_pilot(ps, None, member_id='m_x') == old.pid
-        assert len(ps.pilots) == n
-
-    def test_a_second_removal_cancels_the_old_live_pilot_again(
-            self, tmp_path):
-        plugin, client, sid, ps, old = \
-            self._rejoin_with_live_old_pilot(tmp_path)
-        with patch.object(plugin, '_do_pilot_cancel',
-                          new=AsyncMock()) as cancel:
-            r = client.request(
-                'DELETE', f'{plugin.namespace}/pool/{sid}/fed/members/m_x',
-                json={})
-        assert r.status_code == 200, r.text
-        assert any(c.args[1] is old for c in cancel.await_args_list)
+        assert ps.live_pilots_for('m_x') == [old]
 
 
 class TestPilotFailureIsVisible:

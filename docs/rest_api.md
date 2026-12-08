@@ -341,10 +341,12 @@ so a GPU pilot on two different clusters can live in the same pool:
   the same `joined_at` (and for unstamped pilots from before the field).  A
   re-join with a new `joined_at` starts from the budget it declares; a
   re-attach of the same membership re-sends the same value and keeps its
-  consumption.  A re-POST that differs only in `joined_at` (or `pilot`)
-  updates the member in place.  Without it every pilot of the member is
-  charged.  The pool total (`node_hours_used`) counts every pilot.  The
-  federation sends its resource's join time.
+  consumption.  A stamp can be added in place to a member declared
+  without one; a different stamp is a new membership (remove the member
+  first, else `409`).  Without it every pilot of the member is charged.
+  Budget accounting only: liveness, adoption and `max_pilots` see every
+  pilot of the member.  The pool total (`node_hours_used`) counts every
+  pilot.  The federation sends its resource's join time.
 - `shared_fs` says whether the broker host and the member see the same
   `scratch_base`.  When false the dispatcher never touches `scratch_base`
   locally; a task's inputs travel to the pilot through its own `staging`

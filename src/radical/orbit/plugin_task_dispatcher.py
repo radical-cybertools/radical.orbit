@@ -683,24 +683,23 @@ class PoolState:
         return self.config.member(mid)
 
     def live_pilots_for(self, mid: str) -> list[PilotRecord]:
-        '''Return the live pilots of this member's current membership.
+        '''Return this member's live pilots.
 
-        A pilot of an earlier join (:meth:`of_current_join`) is not the
-        member's any more, though it may still be live while its cancel
-        runs.  A legacy (and pre-121) :class:`PilotRecord` carries
+        A legacy (and pre-121) :class:`PilotRecord` carries
         ``member_id = ''`` -- the id its implicit member has.
         '''
-        return [p for p in self.live_pilots()
-                if p.member_id == mid and self.of_current_join(p)]
+        return [p for p in self.live_pilots() if p.member_id == mid]
 
     def of_current_join(self, pilot: PilotRecord) -> bool:
-        '''Whether *pilot* belongs to its member's current membership.
+        '''Whether *pilot* is charged to its member's current budget.
 
         A member's budget is the one declared with its current join
-        (``PoolMember.joined_at``), so a pilot counts for it only when
+        (``PoolMember.joined_at``), so a pilot is charged to it only when
         stamped with that join -- or when either side carries no stamp (a
         member declared without one, a record from before the stamp).  A
-        pilot whose member is not declared counts for nobody's budget.
+        pilot whose member is not declared is charged to nobody.  Budget
+        accounting only: liveness, adoption and pilot bounds still see
+        every pilot of the member.
         '''
         member = self.member(pilot.member_id)
         if member is None:
@@ -711,8 +710,9 @@ class PoolState:
     def pilot_history(self, mid: str | None = None) -> list[PilotRecord]:
         '''Return this pool's pilot records, oldest first.
 
-        With *mid*, only the pilots of that member's current membership
-        (:meth:`of_current_join`).  Without it, **all** of them — including pilots whose member has since been removed, which
+        With *mid*, only the pilots charged to that member's current budget
+        (:meth:`of_current_join`).  Without it, **all** of them — including
+        pilots whose member has since been removed, which
         is why the pool total is reported separately rather than summed
         from the member figures.
         '''
@@ -2025,7 +2025,7 @@ class PluginTaskDispatcher(Plugin):
         Body is one member declaration.  An **identical** re-POST is a
         ``200 {"created": false}`` no-op, which is what makes the
         federation's restart replay idempotent; one that differs **only** in
-        ``pilot`` and/or ``joined_at`` updates it in place and answers
+        ``pilot`` updates it in place and answers
         ``200 {"created": false, "updated": true}``; any other difference is
         a 409.  There is no other partial update: a member is replaced by
         removing and re-adding it.
@@ -2041,10 +2041,10 @@ class PluginTaskDispatcher(Plugin):
         has already forced the new declaration's bounds to 1/1 before the
         comparison, so whatever bounds it declared never differ.
 
-        ``joined_at`` may change in place because it names the membership,
-        not the resource: a new join of the same member id (or a federation
-        that starts sending the stamp) re-stamps it, and the pilots of the
-        earlier join stop counting against its budget.
+        ``joined_at`` may be *added* in place to a member declared without
+        one (a federation upgraded to send it re-POSTs its members on
+        restart); the member's unstamped pilots keep counting.  A different
+        stamp is a new membership: remove the member first.
 
         No pilot is submitted here — the next housekeeping tick applies
         the new member's ``min_pilots`` floor.  A member switched to
@@ -2071,9 +2071,10 @@ class PluginTaskDispatcher(Plugin):
         existing = ps.config.members.get(member.member_id)
         created  = existing is None
         if not created:
+            stamp = existing.joined_at if existing.joined_at is not None \
+                else member.joined_at
             if self._member_fingerprint(
-                    replace(existing, pilot=member.pilot,
-                            joined_at=member.joined_at)) \
+                    replace(existing, pilot=member.pilot, joined_at=stamp)) \
                     != self._member_fingerprint(member):
                 raise HTTPException(
                     status_code=409,
@@ -2087,8 +2088,8 @@ class PluginTaskDispatcher(Plugin):
                         'created': False,
                         'updated': False}
 
-        # a new member, or only ``pilot`` / ``joined_at`` differ: the new one
-        # holds from the next tick on
+        # a new member, or only ``pilot`` differs / a stamp is added: the new
+        # one holds from the next tick on
         ps.config.members[member.member_id] = member
         ps.config.reproject()
         ps.persist()
@@ -2161,9 +2162,7 @@ class PluginTaskDispatcher(Plugin):
         live = {tid for tid, t in ps.tasks.items() if not t.is_terminal()}
 
         # -- 1. synchronous, before the first await ----------------------
-        # every live pilot of the member, of an earlier join too: one whose
-        # earlier cancel failed must not outlive the member
-        doomed = [p for p in ps.live_pilots() if p.member_id == mid]
+        doomed = ps.live_pilots_for(mid)
         for pilot in doomed:
             pilot.accepting_new_tasks = False
         ps.config.members.pop(mid)
@@ -3118,11 +3117,8 @@ class PluginTaskDispatcher(Plugin):
         if adopt:
             # There is exactly one endpoint to adopt, so a second call
             # while a record for it is live would create a second pilot
-            # bound to the same child endpoint name.  A pilot of an earlier
-            # join counts too: it holds the endpoint until its cancel is
-            # through, and a later tick adopts anew.
-            live = [p for p in pool_state.live_pilots()
-                    if p.member_id == member.member_id]
+            # bound to the same child endpoint name.
+            live = pool_state.live_pilots_for(member.member_id)
             if live:
                 # the live pilot need not be an adopted one: a member
                 # re-declared from ``submit`` to ``endpoint`` keeps its
@@ -4127,10 +4123,9 @@ class PluginTaskDispatcher(Plugin):
     @staticmethod
     def _paused(ps: PoolState, pilot: PilotRecord) -> bool:
         '''Whether *pilot* is paused for liveness or an orphan cancel -- not
-        because its member is being (or was) removed: a pilot of an earlier
-        join stays closed after its member re-joined.'''
+        because its member is being removed.'''
         return pilot.state == PILOT_ACTIVE and not pilot.accepting_new_tasks \
-            and (not pilot.member_id or ps.of_current_join(pilot))
+            and (not pilot.member_id or pilot.member_id in ps.config.members)
 
     def _unpause(self, ps: PoolState, pilot: PilotRecord) -> None:
         '''Let a paused pilot accept tasks again.'''
