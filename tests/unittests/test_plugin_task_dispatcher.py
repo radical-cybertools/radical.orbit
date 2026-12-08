@@ -2929,6 +2929,56 @@ class TestClassPoolSummary:
         assert sum(m['node_hours_used'] for m in s['members']) == 0.0
         assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
 
+    @staticmethod
+    def _done_pilot(ps, sid, pid='p.1', mid='m_x'):
+        now = time.time()
+        ps.pilots[pid] = PilotRecord(
+            pid=pid, pool='fed', owning_sid=sid, size_key='d',
+            rhapsody_backend='concurrent', state=PILOT_DONE,
+            member_id=mid, nodes=1, cpus_per_node=4,
+            submitted_at=now - 3600, active_at=now - 3600, finished_at=now)
+        return ps.pilots[pid]
+
+    def test_a_rejoined_member_starts_with_its_new_budget(self, tmp_path):
+        """A re-join declares a new budget; the pilots of the earlier join
+        are not charged against it, but the pool total still counts them."""
+        budget = {'node_hours': 1.0}
+        plugin, client, sid = _class_session(tmp_path, members=[
+            _member('m_x', budget=budget), _member('m_y')])
+        ps  = _pool(plugin, sid, 'fed')
+        old = self._done_pilot(ps, sid)
+        assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
+        with patch.object(plugin, '_get_psij_client',
+                          new=AsyncMock(return_value=None)):
+            client.request(
+                'DELETE', f'{plugin.namespace}/pool/{sid}/fed/members/m_x',
+                json={})
+        assert old.retired is True
+        r = client.post(f'{plugin.namespace}/pool/{sid}/fed/members',
+                        json=_member('m_x', budget=budget))
+        assert r.status_code == 200, r.text
+        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
+        assert ps.pilot_history('m_x') == []
+        s = plugin._summarize_pool(ps, verbose=True)
+        assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
+
+    def test_a_reload_retires_finished_pilots_of_absent_members(
+            self, tmp_path):
+        """Pilots that finished before ``retired`` existed are retired on
+        load when their member is gone; a present member keeps its own."""
+        plugin, client, sid = _class_session(tmp_path, members=[
+            _member('m_x', budget={'node_hours': 5.0})])
+        ps = _pool(plugin, sid, 'fed')
+        self._done_pilot(ps, sid, pid='p.gone', mid='m_gone')
+        self._done_pilot(ps, sid, pid='p.mine', mid='m_x')
+        ps.persist()
+
+        _, plugin2 = _make_plugin(tmp_path)
+        ps2 = _pool(plugin2, sid, 'fed')
+        assert ps2.pilots['p.gone'].retired is True
+        assert ps2.pilots['p.mine'].retired is False
+        assert ps2.member_budget_left('m_x') == pytest.approx(4.0, abs=0.01)
+
 
 class TestPilotFailureIsVisible:
     """A member whose every submit fails must not read as a healthy idle one.

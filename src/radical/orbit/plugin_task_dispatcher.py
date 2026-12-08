@@ -648,6 +648,14 @@ class PoolState:
             if not p.endpoint_name:
                 p.endpoint_name = member.endpoint_name
 
+        # A finished pilot whose member is not declared any more belongs to
+        # an earlier membership; retire it, as ``_route_remove_member``
+        # does, so a later re-join of the member starts its budget afresh.
+        # This also covers pilots that finished before ``retired`` existed.
+        for p in self.pilots.values():
+            if p.is_terminal() and p.member_id not in config.members:
+                p.retired = True
+
         # Policy resolved by name through the manual registry (see
         # task_dispatcher_policy; default 'conservative').
         self.policy = make_policy(config)
@@ -693,20 +701,24 @@ class PoolState:
     def pilot_history(self, mid: str | None = None) -> list[PilotRecord]:
         '''Return this pool's pilot records, oldest first.
 
-        With *mid*, only that member's pilots.  Without it, **all** of
-        them — including pilots whose member has since been removed, which
-        is why the pool total is reported separately rather than summed
-        from the member figures.
+        With *mid*, only the pilots of that member's current membership
+        (none of its ``retired`` ones).  Without it, **all** of them —
+        including pilots whose member has since been removed, which is why
+        the pool total is reported separately rather than summed from the
+        member figures.
         '''
         pilots = self.pilots.values() if mid is None \
-            else [p for p in self.pilots.values() if p.member_id == mid]
+            else [p for p in self.pilots.values()
+                  if p.member_id == mid and not p.retired]
         return sorted(pilots, key=lambda p: p.submitted_at)
 
     def member_budget_left(self, mid: str,
                            now: float | None = None) -> float | None:
         '''Return the member's remaining node-hours, or ``None`` if unbounded.
 
-        Consumption counts every one of the member's pilots, live included.
+        Consumption counts every pilot of the member's current membership,
+        live included; pilots of an earlier join are retired and do not
+        count against the budget the member re-joined with.
         '''
         member = self.member(mid)
         if member is None:
@@ -2138,6 +2150,11 @@ class PluginTaskDispatcher(Plugin):
             pilot.accepting_new_tasks = False
         ps.config.members.pop(mid)
         ps.config.reproject()
+        # The member's budget ends with its membership: a re-join declares
+        # a new one, which its old pilots must not be charged against.
+        for pilot in ps.pilots.values():
+            if pilot.member_id == mid:
+                pilot.retired = True
         try:
             ps.policy.on_member_removed(mid)
         except Exception as e:
