@@ -905,9 +905,10 @@ broker `mkdir`s a task cwd **only when the placed member declares
    handled.
    **Rhapsody-dialect tasks are excluded**: `_route_submit_rh`
    (`:1097-1170`) carries `cwd` inside the opaque `task_dict`, which is
-   forwarded verbatim (`:1786-1787`) and never rewritten. They keep
-   requiring a cwd from the client, and the 400 message says so. (Their
-   `requirements` *are* validated, §4.4.)
+   forwarded verbatim (`:1786-1787`) and never rewritten. Executable ones
+   keep requiring a cwd from the client, and the 400 message says so; a
+   function task needs none (changed after this plan: DT engine tasks are
+   function tasks). (Their `requirements` *are* validated, §4.4.)
 3. **Directory creation.** `shared_fs: true` → the dispatcher creates the
    assigned cwd itself, in `_claim`, with
    `Path(task.cwd).mkdir(parents=True, exist_ok=True)`. Note this is *not*
@@ -1124,8 +1125,8 @@ Unit, per module (all under `tests/unittests/`, existing files):
   member without `force`, and **drains** (a sibling member's ACTIVE pilot
   picks the re-queued task up without waiting for a tick);
   `cwd` optional for a class pool and assigned at dispatch; a rhapsody-dialect
-  task needs none (its dict is forwarded verbatim and runs where the pilot's
-  rhapsody session runs it; changed after plan 121); `stage_in` with **no record** behaves exactly as
+  function task needs none, an executable one still requires a cwd (changed
+  after plan 121); `stage_in` with **no record** behaves exactly as
   today, `stage_in`/`stage_out` 409 for an unplaced task and for a non-shared
   member; `inputs_b64` spools into `<state_dir>/inputs/<task_id>/` and lands
   in `TaskRecord.spooled` (not `inputs`), is copied into a shared-FS cwd and

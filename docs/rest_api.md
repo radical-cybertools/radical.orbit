@@ -461,9 +461,12 @@ rewritten.
 - An explicit `cwd` is a `400 explicit cwd is not valid for a pool with
   non-shared members` as soon as any member declares `shared_fs: false`.
 - Rhapsody-dialect tasks are excluded: their task dict is forwarded
-  verbatim and never rewritten, so the dispatcher assigns no cwd.  A dialect
-  task without one (a function task never carries one) is accepted and runs
-  where the pilot's rhapsody session runs it, as in a single-member pool.
+  verbatim and never rewritten, so the dispatcher assigns no cwd.  A
+  function task needs none and is accepted without one, as in a
+  single-member pool.  An executable dialect task in a class pool must carry
+  a top-level `cwd` (`400 rhapsody-dialect executable tasks must carry an
+  explicit 'cwd' in a class pool; ...`): without one it would run in a
+  different directory on each member.
 
 ### `inputs_b64`: task inputs that travel with the submit
 

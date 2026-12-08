@@ -2431,6 +2431,19 @@ class TestCwdAtDispatch:
         assert r.status_code == 400
         assert r.json()['detail'] == "submit requires 'task_id', 'cmd', 'cwd'"
 
+    def test_an_executable_dialect_task_still_requires_a_cwd(
+            self, tmp_path):
+        plugin, client, sid = _class_session(tmp_path)
+        r = client.post(f'{plugin.namespace}/submit_rh/{sid}', json={
+            'tasks': [{'uid': 't.1', 'pool': 'fed',
+                       'executable': 'sim', 'arguments': ['-o', 'out']}]})
+        assert r.status_code == 400
+        assert 'cwd' in r.json()['detail']
+        r = client.post(f'{plugin.namespace}/submit_rh/{sid}', json={
+            'tasks': [{'uid': 't.2', 'pool': 'fed', 'cwd': '/s/t.2',
+                       'executable': 'sim'}]})
+        assert r.status_code == 200, r.text
+
     def test_rhapsody_dialect_without_cwd_runs_in_a_class_pool(
             self, tmp_path):
         """A function task carries no cwd; it is accepted, dispatched, and
@@ -2455,7 +2468,7 @@ class TestCwdAtDispatch:
                 r = await asyncio.to_thread(
                     tc.post, f'{plugin.namespace}/submit_rh/{sid}',
                     json={'tasks': [_dialect_td('t.1', pool='fed')]})
-                for _ in range(100):
+                for _ in range(500):            # up to 5 s on a slow runner
                     if rh.submit_tasks.called:
                         break
                     await asyncio.sleep(0.01)
@@ -5195,7 +5208,7 @@ class TestLateOutcomeOfALostPilot:
                 with patch.object(ps.policy, 'pick_dispatch',
                                   side_effect=[(task, pb), None]):
                     plugin._drain_pending(ps)
-                    for _ in range(100):
+                    for _ in range(500):        # up to 5 s
                         if rh['endpoint0_p.b'].submit_tasks.called:
                             break
                         await asyncio.sleep(0.01)

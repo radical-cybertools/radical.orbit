@@ -2472,12 +2472,20 @@ class PluginTaskDispatcher(Plugin):
                     status_code=400,
                     detail='inputs_b64 is only supported for pool-mode '
                            'exec tasks')
-            # No cwd check, in a class pool either: the dict is forwarded
-            # verbatim, and a cwd is a backend-specific rhapsody setting
-            # (``task_backend_specific_kwargs`` / ``process_template``) that
-            # a function task does not use.  A task without one runs where
-            # the pilot's rhapsody session runs it -- what it already does
-            # in a single-member pool.
+            if ps.config.multi_member and not td.get('cwd') \
+                    and 'function' not in td:
+                # The dispatcher assigns a cwd at dispatch for exec-style
+                # tasks only: a rhapsody task dict is forwarded verbatim
+                # and never rewritten.  An executable task without one
+                # would run wherever the chosen member's session runs, a
+                # different directory per member.  A function task uses no
+                # cwd, so it needs none (as in a single-member pool).
+                raise HTTPException(
+                    status_code=400,
+                    detail="rhapsody-dialect executable tasks must carry "
+                           "an explicit 'cwd' in a class pool; the "
+                           "dispatcher assigns one only for exec-style "
+                           "tasks")
             grouped.setdefault(pool_name, []).append((td, req))
 
         now  = time.time()
