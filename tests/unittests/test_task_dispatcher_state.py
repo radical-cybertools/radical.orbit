@@ -517,3 +517,10 @@ class TestNodeHours:
                  {'nodes':  2, 'size_key': 'default',
                   'active_at': None}]                          # 0
         assert node_hours(_recs(hist), now=1e9) == 7.0
+
+    def test_since_charges_only_the_time_after_it(self):
+        hist = [{'nodes': 2, 'active_at': 0.0, 'finished_at': 7200.0},
+                {'nodes': 1, 'active_at': 0.0, 'finished_at': 1800.0},
+                {'nodes': 1, 'active_at': 5400.0, 'finished_at': 9000.0}]
+        # from 3600 on: 2 x 1 h + 0 + 1 x 1 h
+        assert node_hours(_recs(hist), since=3600.0) == 3.0

@@ -415,6 +415,30 @@ class TestPilotMode:
         assert back.members['perlmutter'].end_time == 1757000000.0
         assert back.members['perlmutter'].pilot    == 'endpoint'
 
+    def test_joined_at_round_trips_through_to_dict(self):
+        cfg = parse_pools(_class_pool_dict(members=[
+            _member_dict(joined_at=1757000000)]))['fed-gpu']
+        assert cfg.members['perlmutter'].joined_at == 1757000000.0
+        back = parse_pools({'pools': [cfg.to_dict()]})['fed-gpu']
+        assert back == cfg
+        assert parse_pools(_class_pool_dict(members=[_member_dict()])
+                           )['fed-gpu'].members['perlmutter'].joined_at \
+            is None
+
+    @pytest.mark.parametrize('bad', [0, -1, 'x', True, float('nan'),
+                                     float('inf'), 10 ** 400])
+    def test_a_bad_joined_at_is_refused(self, bad):
+        with pytest.raises(PoolConfigError, match="'joined_at'"):
+            parse_pools(_class_pool_dict(members=[
+                _member_dict(joined_at=bad)]))
+
+    def test_a_joined_at_in_the_future_is_refused(self):
+        """It would charge the member's budget nothing."""
+        import time
+        with pytest.raises(PoolConfigError, match="in the future"):
+            parse_pools(_class_pool_dict(members=[
+                _member_dict(joined_at=time.time() + 3600)]))
+
     def test_an_end_time_of_zero_is_not_an_end_time(self):
         """It would cap every pilot deadline at the epoch."""
         with pytest.raises(PoolConfigError, match="'end_time'"):

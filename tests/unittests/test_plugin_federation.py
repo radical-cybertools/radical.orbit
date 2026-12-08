@@ -15,6 +15,7 @@ Two layers:
 """
 
 import asyncio
+import dataclasses
 import concurrent.futures
 import json
 import logging
@@ -480,6 +481,9 @@ class TestJoin:
         decl = _member_decl(fake, 'fed-cpu', 'alpha.default')
         assert decl['endpoint_name'] == 'ep0'
         assert decl['queue']         == 'allocation'
+        # the join stamp names the membership (its budget is per join)
+        assert decl['joined_at'] == \
+            plugin._state.resources['alpha'].joined_at > 0
         assert decl['default_size']  == 'default'
         size = decl['pilot_sizes']['default']
         assert size['cpus_per_node']    == 8      # from declared cores
@@ -2593,6 +2597,11 @@ class TestCoHosted:
                     _alloc_body(name='local', budget={'node_hours': 10.0}))
         ps  = td._pool_states[FED_SESSION_SID]['fed-cpu']
         now = time.time()
+        # the budget is charged from the join on: date the join back to
+        # before this hour-old pilot
+        member = ps.config.members['local.default']
+        ps.config.members['local.default'] = dataclasses.replace(
+            member, joined_at=now - 3700)
         ps.pilots['p.1'] = PilotRecord(
             pid='p.1', pool='fed-cpu', owning_sid=FED_SESSION_SID,
             size_key='default', rhapsody_backend='concurrent',
