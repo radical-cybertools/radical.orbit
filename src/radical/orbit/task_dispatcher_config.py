@@ -139,6 +139,14 @@ class PoolMember:
     with the same ``walltime_sec`` on every re-attach, so only an absolute
     instant keeps a re-adopted pilot from being given a deadline past the
     allocation it runs in.
+
+    ``joined_at`` identifies the membership: the epoch of the join that
+    declared it (the federation sends its resource's join time).  The
+    member's node-hour ``budget`` is that join's, so it is charged only for
+    the pilots stamped with the same ``joined_at`` (and for unstamped ones,
+    which predate the stamp).  A re-attach of the same membership re-sends
+    the same value; ``None`` (a member declared without one) charges every
+    pilot of the member, as before.
     '''
     member_id     : str                     # unique within the pool; MEMBER_RE
     endpoint_name : str                     # required — no auto-pick for members
@@ -154,6 +162,7 @@ class PoolMember:
     budget        : dict[str, float] = field(default_factory=dict)
     pilot         : str  = PILOT_SUBMIT     # 'submit' | 'endpoint'
     end_time      : float | None = None     # allocation end, absolute epoch
+    joined_at     : float | None = None     # the membership's join epoch
 
     def __post_init__(self) -> None:
         '''Force the pilot floor and ceiling of an adopted member to 1.
@@ -623,6 +632,15 @@ def parse_member(d: Any, source: str, *, pool_name: str) -> PoolMember:
                 f"got {end_time!r}")
         end_time = float(end_time)
 
+    joined_at = d.get('joined_at')
+    if joined_at is not None:
+        if isinstance(joined_at, bool) or \
+                not isinstance(joined_at, (int, float)) or joined_at <= 0:
+            raise PoolConfigError(
+                f"{source}: 'joined_at' must be a positive epoch or null, "
+                f"got {joined_at!r}")
+        joined_at = float(joined_at)
+
     budget = d.get('budget', {})
     if not isinstance(budget, dict):
         raise PoolConfigError(f"{source}: 'budget' must be an object")
@@ -647,6 +665,7 @@ def parse_member(d: Any, source: str, *, pool_name: str) -> PoolMember:
         budget        = {k: float(v) for k, v in budget.items()},
         pilot         = pilot,
         end_time      = end_time,
+        joined_at     = joined_at,
     )
 
 

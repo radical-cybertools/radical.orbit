@@ -126,11 +126,11 @@ class PilotRecord:
     # ``psij_job_id``: a *submitted* pilot has none either, for the window
     # between its child endpoint name being pre-bound and psij answering.
     adopted            : bool        = False
-    # The pilot belongs to an **earlier membership** of its member: the
-    # member was removed after it.  A member's budget is the one declared
-    # with its current join, so it is charged only for the pilots of that
-    # join.  The pool-level history still counts a retired pilot.
-    retired            : bool        = False
+    # The ``joined_at`` of the membership this pilot was started for
+    # (``PoolMember.joined_at``): a member's budget is charged only for the
+    # pilots of its current join.  ``None``: unstamped (no stamp declared, or
+    # a record from before the field), charged to every join of the member.
+    member_joined_at   : float | None = None
 
     def lag(self) -> float | None:
         '''Return the PENDING→ACTIVE duration, or ``None`` if not yet active.'''

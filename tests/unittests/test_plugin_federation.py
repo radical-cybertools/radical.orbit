@@ -144,12 +144,11 @@ class _FakeDispatcher:
                 'members': sorted(held), 'created': created}
 
     async def del_member(self, sid, pool, member_id, *, cancel_tasks=False,
-                         force=False, fail_unsatisfiable=True, retire=True):
+                         force=False, fail_unsatisfiable=True):
         self.calls.append(('del_member', sid, pool, member_id))
         self.removed.append({'pool': pool, 'member_id': member_id,
                              'cancel_tasks': cancel_tasks, 'force': force,
-                             'fail_unsatisfiable': fail_unsatisfiable,
-                             'retire': retire})
+                             'fail_unsatisfiable': fail_unsatisfiable})
         self._maybe_fail('del_member')
         if sid not in self.sessions:
             raise HTTPException(status_code=404,
@@ -481,6 +480,9 @@ class TestJoin:
         decl = _member_decl(fake, 'fed-cpu', 'alpha.default')
         assert decl['endpoint_name'] == 'ep0'
         assert decl['queue']         == 'allocation'
+        # the join stamp names the membership (its budget is per join)
+        assert decl['joined_at'] == \
+            plugin._state.resources['alpha'].joined_at > 0
         assert decl['default_size']  == 'default'
         size = decl['pilot_sizes']['default']
         assert size['cpus_per_node']    == 8      # from declared cores
@@ -846,8 +848,7 @@ class TestJoinWithMembers:
         assert fake.removed == [{'pool': 'fed-cpu',
                                  'member_id': 'local_b.cpu',
                                  'cancel_tasks': False, 'force': True,
-                                 'fail_unsatisfiable': True,
-                                 'retire': True}]
+                                 'fail_unsatisfiable': True}]
         assert fake.members_of('fed-cpu') == []
 
 
@@ -1768,8 +1769,6 @@ class TestTopology:
                  c['cancel_tasks']) for c in fake.removed] == \
             [('local_b.cpu', True, False, False),
              ('local_b.gpu', True, False, False)]
-        # a detach keeps the membership's pilots charged to its budget
-        assert all(c['retire'] is False for c in fake.removed)
         assert plugin._attached == set()
         # the fed session itself is untouched
         assert FED_SESSION_SID in fake.sessions
@@ -2399,14 +2398,13 @@ class TestDispatcherMemberVerbs:
         assert method == 'DELETE'
         assert path == '/task_dispatcher/pool/fed/fed-gpu/members/a.gpu'
         assert body == {'cancel_tasks': True, 'force': True,
-                        'fail_unsatisfiable': False, 'retire': True}
+                        'fail_unsatisfiable': False}
 
     def test_del_member_defaults_match_the_dispatcher(self):
         api, host = self._api()
         _run(api.del_member('fed', 'fed-gpu', 'a.gpu'))
         assert host.calls[0][2] == {'cancel_tasks': False, 'force': False,
-                                    'fail_unsatisfiable': True,
-                                    'retire': True}
+                                    'fail_unsatisfiable': True}
 
     def test_del_member_error_is_mapped_through(self):
         route = '/task_dispatcher/pool/fed/fed-gpu/members/a.gpu'

@@ -336,6 +336,15 @@ so a GPU pilot on two different clusters can live in the same pool:
   member does not retro-fit running pilots.
 - `budget` is `{}` or `{"node_hours": <positive number>}` — allocations are
   per site, so budgets are per member.
+- `joined_at` (optional, a positive epoch) names the membership: the
+  budget is that join's, so it is charged only for the pilots started under
+  the same `joined_at` (and for unstamped pilots from before the field).  A
+  re-join with a new `joined_at` starts from the budget it declares; a
+  re-attach of the same membership re-sends the same value and keeps its
+  consumption.  A re-POST that differs only in `joined_at` (or `pilot`)
+  updates the member in place.  Without it every pilot of the member is
+  charged.  The pool total (`node_hours_used`) counts every pilot.  The
+  federation sends its resource's join time.
 - `shared_fs` says whether the broker host and the member see the same
   `scratch_base`.  When false the dispatcher never touches `scratch_base`
   locally; a task's inputs travel to the pilot through its own `staging`
@@ -373,8 +382,7 @@ next housekeeping tick applies the new member's `min_pilots` floor.
 Flags travel in the **JSON body**, not the query string:
 
 ```json
-{"cancel_tasks": false, "force": false, "fail_unsatisfiable": true,
- "retire": true}
+{"cancel_tasks": false, "force": false, "fail_unsatisfiable": true}
 ```
 
 An empty body means the defaults above.  Returns
@@ -399,13 +407,6 @@ than waiting a tick.
 - `force` is required to remove the **last** member; otherwise `409`.
   A member-less class pool persists and replays; it just cannot run
   anything until a member is added back.
-- `retire` (default `true`) ends the member's node-hour budget with its
-  membership: its pilots are marked `retired`, and a re-join (same
-  `member_id`) is charged only for the pilots of the new join.  A retired
-  pilot still live (its cancel pending) is never un-paused, and holds an
-  adopted endpoint until it ends.  Pass `false` when the same membership
-  comes back (the federation's detach of a lost endpoint): its pilots stay
-  charged.  The pool total (`node_hours_used`) counts every pilot.
 - `404` for an unknown session, pool or member; `409` for a non-class pool.
 
 ### Pool summaries

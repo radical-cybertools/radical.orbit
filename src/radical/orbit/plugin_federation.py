@@ -306,12 +306,8 @@ class _DispatcherAPI:
     async def del_member(self, sid: str, pool: str, member_id: str, *,
                          cancel_tasks: bool = False,
                          force: bool = False,
-                         fail_unsatisfiable: bool = True,
-                         retire: bool = True) -> dict:
+                         fail_unsatisfiable: bool = True) -> dict:
         '''Remove one member; returns the drain counters.
-
-        ``retire=False`` keeps the member's pilots charged against its
-        budget (a detach: the same membership comes back).
 
         The flags travel in the **body**, not the query string: the plugin
         host's ``handle_request`` takes no query string, so ``?force=true``
@@ -319,8 +315,7 @@ class _DispatcherAPI:
         '''
         body = {'cancel_tasks'      : bool(cancel_tasks),
                 'force'             : bool(force),
-                'fail_unsatisfiable': bool(fail_unsatisfiable),
-                'retire'            : bool(retire)}
+                'fail_unsatisfiable': bool(fail_unsatisfiable)}
         return await self._call('DELETE',
                                 f'pool/{sid}/{pool}/members/{member_id}', body)
 
@@ -1041,6 +1036,10 @@ class PluginFederation(Plugin):
             'shared_fs'    : bool(member.shared_fs),
             'attributes'   : member.match_attributes(),
             'budget'       : dict(member.budget or {}),
+            # names the membership: a re-attach re-sends it, a new join
+            # sends a new one, and the dispatcher charges the member's
+            # budget only for the pilots of the current join
+            'joined_at'    : rec.joined_at or None,
         }
 
     def _class_pool_decls(self,
@@ -2448,7 +2447,7 @@ class PluginFederation(Plugin):
             await self._dispatcher.del_member(
                 FED_SESSION_SID, member.pool_name,
                 member.member_id, cancel_tasks=False,
-                force=True, fail_unsatisfiable=False, retire=False)
+                force=True, fail_unsatisfiable=False)
         except Exception as e:
             log.info('[%s] detach %s: %s',
                      self.instance_name, member.member_id, e)
