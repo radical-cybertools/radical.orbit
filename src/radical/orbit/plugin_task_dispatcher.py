@@ -3896,6 +3896,17 @@ class PluginTaskDispatcher(Plugin):
         '''Return the plain-dict view of a task record.'''
         return asdict(task)
 
+    def _brief_task_dict(self, task: TaskRecord, cut: int = 512) -> dict:
+        '''A task's dict for summaries: no ``cmd``, strings cut to *cut*.'''
+        d = self._task_dict(task)
+        d['cmd'] = None
+        for k, v in d.items():
+            if isinstance(v, str) and len(v) > cut:
+                d[k] = v[:cut] + f'... [{len(v)} chars]'
+            elif isinstance(v, (list, dict)) and len(repr(v)) > cut:
+                d[k] = f'[{len(v)} items]'
+        return d
+
     def _pilot_dict(self, pilot: PilotRecord) -> dict:
         '''Return the plain-dict view of a pilot record.'''
         return asdict(pilot)
@@ -3952,10 +3963,11 @@ class PluginTaskDispatcher(Plugin):
         }
         if verbose:
             summary['pilots'] = [self._pilot_dict(p) for p in live]
-            # without ``cmd``: a function task's command carries its
-            # pickled payload, and 50 of them overran the frame cap
+            # without ``cmd`` and with long strings cut: a function task's
+            # command carries its pickled payload, and 50 of them overran
+            # the frame cap
             summary['recent_tasks'] = [
-                {**self._task_dict(t), 'cmd': None}
+                self._brief_task_dict(t)
                 for t in sorted(ps.tasks.values(),
                                 key=lambda t: t.arrival_ts,
                                 reverse=True)[:50]
