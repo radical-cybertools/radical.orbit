@@ -4434,10 +4434,13 @@ class PluginTaskDispatcher(Plugin):
         '''
         view  = {k: getattr(task, k) for k in _TASK_SUMMARY_FIELDS}
         # the child's frame decides the type: a non-string is rendered as
-        # JSON, so the (cut) text stays machine-readable
+        # JSON text (readable; once cut, no longer parseable), else str()
         error = task.error
         if error is not None and not isinstance(error, str):
-            error = json.dumps(error, default=str)
+            try:
+                error = json.dumps(error, default=str)
+            except (TypeError, ValueError):     # e.g. bytes keys
+                error = str(error)
         cut   = bool(error) and len(error) > TASK_ERROR_VIEW_MAX
         view['error']           = error[:TASK_ERROR_VIEW_MAX] if cut else error
         view['error_truncated'] = cut

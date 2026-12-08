@@ -3011,9 +3011,14 @@ class TestPoolDetailSize:
             task_id='t.1', pool='cpu', owning_sid=sid, cmd=['true'],
             cwd='/s', state=TASK_FAILED, arrival_ts=1.0,
             error={'msg': 'x' * 2000})
+        ps.tasks['t.2'] = TaskRecord(
+            task_id='t.2', pool='cpu', owning_sid=sid, cmd=['true'],
+            cwd='/s', state=TASK_FAILED, arrival_ts=2.0,
+            error={b'msg': 'x'})                 # not JSON-encodable
         r = client.get(f'{plugin.namespace}/pool/{sid}/cpu')
         assert r.status_code == 200, r.text
         by_id = {t['task_id']: t for t in r.json()['recent_tasks']}
+        assert by_id['t.2']['error'] == "{b'msg': 'x'}"
         assert by_id['t.0']['error'] == '42'
         assert by_id['t.1']['error'].startswith('{"msg": "xxx')   # JSON
         assert len(by_id['t.1']['error']) == 1024
