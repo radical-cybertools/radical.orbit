@@ -485,6 +485,11 @@ class PoolStore:
         with self._lock:
             try:
                 yield self._db()
+            except sqlite3.Error:
+                # a broken handle (a stale NFS handle, a replaced file)
+                # must not fail every retry: the next call opens anew
+                self._drop_conn()
+                raise
             finally:
                 if self._closed:
                     self._drop_conn()
@@ -556,7 +561,17 @@ class PoolStore:
                     # short: the file is stale, set it aside now
                     os.replace(legacy,
                                legacy.with_name(LEGACY_NAME + '.migrated'))
-            return self._load()
+            try:
+                return self._load()
+            except (ValueError, TypeError) as e:
+                # a row that does not decode: damage too (a legacy file
+                # that does not import is not, and is raised as it is)
+                return self._recover(e, legacy)
+            finally:
+                # a dormant (replayed) pool holds no descriptor; the first
+                # write opens the connection again
+                with self._lock:
+                    self._drop_conn()
         except sqlite3.DatabaseError as e:
             # A damaged file ('not a database', 'malformed': the base class
             # itself) must not keep the pool from ever being declared
@@ -566,9 +581,6 @@ class PoolStore:
             # not damage, and the good file stays where it is.
             if type(e) is not sqlite3.DatabaseError:
                 raise
-            return self._recover(e, legacy)
-        except (ValueError, TypeError) as e:
-            # a row that does not decode: damage too
             return self._recover(e, legacy)
 
     def _recover(self, err: Exception, legacy: Path) -> dict:
@@ -583,7 +595,7 @@ class PoolStore:
         '''Move a damaged ``state.db`` (and its journal) out of the way.'''
         with self._lock:
             self._drop_conn()
-        stamp = time.strftime('%Y%m%d-%H%M%S')
+        stamp = time.strftime('%Y%m%d-%H%M%S') + f'-{time.time_ns() % 10**9}'
         for name in (DB_NAME, DB_NAME + '-journal'):
             src = self._dir / name
             if src.exists():

@@ -374,6 +374,26 @@ class TestMigration:
         assert any(p.name.startswith('state.db.corrupt-')
                    for p in state_dir.iterdir())
 
+    def test_a_loaded_store_holds_no_connection(self, tmp_path):
+        """Replayed (possibly dormant) pools hold no descriptor."""
+        store = PoolStore(tmp_path / 'pool')
+        store.write(meta={'config': {'name': 'cpu'}})
+        store.close()
+        store = PoolStore(tmp_path / 'pool')
+        store.load()
+        assert store._conn is None
+        store.write(tasks=[_task('t.1', TASK_QUEUED)])   # reopens
+        assert store._conn is not None
+
+    def test_a_store_error_drops_the_connection(self, tmp_path):
+        store = PoolStore(tmp_path / 'pool')
+        store.write(meta={'config': {'name': 'cpu'}})
+        with pytest.raises(Exception):
+            with store._using() as db:
+                db.execute('SELECT * FROM no_such_table')
+        assert store._conn is None
+        assert store.count('tasks') == 0                 # opens anew
+
     def test_a_late_write_after_close_keeps_no_connection(self, tmp_path):
         store = PoolStore(tmp_path / 'pool')
         store.write(tasks=[_task('t.1', TASK_QUEUED)])

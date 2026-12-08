@@ -2514,8 +2514,9 @@ class PluginTaskDispatcher(Plugin):
         try:
             self._persist_ack(pool_state, undo)
         except HTTPException:
-            if spooled and undo[task_id] is None:
-                pool_state.drop_spool(task_id)   # no record owns it now
+            prev = undo[task_id]
+            if spooled and (prev is None or prev.is_terminal()):
+                pool_state.drop_spool(task_id)   # no live record owns it
             raise
 
         self._dispatch_notify('task_status', self._task_dict(record))
@@ -4494,7 +4495,9 @@ class PluginTaskDispatcher(Plugin):
         except sqlite3.Error as e:
             raise HTTPException(
                 status_code=503,
-                detail=f'pool state not readable: {e}') from e
+                detail=f'pool state not readable ({e}); in a batch, tasks '
+                       f'of other pools may be accepted -- resubmit the '
+                       f'same uids') from e
 
     def _retry_persist(self, sid: str, name: str) -> None:
         '''Persist a pool whose persist failed again after
