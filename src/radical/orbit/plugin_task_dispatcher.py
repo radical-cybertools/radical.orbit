@@ -633,6 +633,7 @@ class PoolState:
         self.scratch_base = scratch_base
         self.owning_sid   = owning_sid
         self._plugin      = plugin
+        self._persist_failing = False
 
         state_dir.mkdir(parents=True, exist_ok=True)
         scratch_base.mkdir(parents=True, exist_ok=True)
@@ -813,7 +814,39 @@ class PoolState:
         whose record was assigned to since (its ``_dirty`` flag).  Then
         finished tasks beyond ``config.task_history`` are dropped from
         memory.  Returns the number of rows written.
+
+        Never raises: a store error (locked, I/O, disk full) is logged, the
+        rows stay dirty, and the plugin retries the pool after
+        :data:`_PERSIST_RETRY_SEC` -- every caller (drain, submit, the
+        notification flush) goes on with its in-memory state.
         '''
+        try:
+            written = self._write_changes()
+        except Exception as e:
+            self._persist_failed(e)
+            return 0
+        if self._persist_failing:
+            self._persist_failing = False
+            log.info('task_dispatcher: pool %s/%s persists again',
+                     self.owning_sid, self.config.name)
+        self._evict_finished()
+        return written
+
+    def _persist_failed(self, err: Exception) -> None:
+        '''Log a failed persist (the traceback once per failure streak)
+        and ask the plugin to retry this pool.'''
+        if self._persist_failing:
+            log.warning('task_dispatcher: pool %s/%s still not persisted: '
+                        '%s', self.owning_sid, self.config.name, err)
+        else:
+            self._persist_failing = True
+            log.exception('task_dispatcher: persist of pool %s/%s failed; '
+                          'retrying', self.owning_sid, self.config.name)
+        if self._plugin is not None:
+            self._plugin._retry_persist(self.owning_sid, self.config.name)
+
+    def _write_changes(self) -> int:
+        '''The write of :meth:`persist`; raises on a store error.'''
         meta = {'owning_sid': self.owning_sid,
                 'config'    : self.config.to_dict()}
         meta = {k: v for k, v in meta.items()
@@ -831,7 +864,6 @@ class PoolState:
         self._saved_pilots.update(rows)
         for t in tasks:
             t._dirty = False
-        self._evict_finished()
         return written
 
     def _evict_finished(self) -> None:
@@ -1337,6 +1369,9 @@ class PluginTaskDispatcher(Plugin):
         self._rh_notify_bytes                     = 0
         self._rh_notify_lock                      = threading.Lock()
         self._rh_flush_scheduled                  = False
+        # pools whose persist failed, retried on their own timer
+        self._persist_retry: set[tuple[str, str]] = set()
+        self._persist_retry_armed                 = False
         self._dirty_pools: set[tuple[str, str]]   = set()
 
         # Single housekeeping loop; started once a running loop exists.
@@ -4338,16 +4373,7 @@ class PluginTaskDispatcher(Plugin):
     def _mark_dirty(self, pool_state: PoolState) -> None:
         '''Coalesce this pool's next ledger persist into the flush window.'''
         if self._notify_window <= 0:
-            try:
-                pool_state.persist()
-            except Exception:
-                # as in _flush_rh: the caller's notification and drain must
-                # still run; the rows stay dirty and are retried
-                log.exception('[%s] persist of pool %s/%s failed',
-                              self.instance_name, pool_state.owning_sid,
-                              pool_state.config.name)
-                self._retry_persist(pool_state.owning_sid,
-                                    pool_state.config.name)
+            pool_state.persist()            # never raises: retried
             return
         with self._rh_notify_lock:
             self._dirty_pools.add((pool_state.owning_sid,
@@ -4359,25 +4385,34 @@ class PluginTaskDispatcher(Plugin):
             self._schedule_rh_flush(self._notify_window)
 
     def _retry_persist(self, sid: str, name: str) -> None:
-        '''Re-mark a pool whose persist failed and flush it again after
+        '''Persist a pool whose persist failed again after
         :data:`_PERSIST_RETRY_SEC`: an idle pool would otherwise keep its
-        last rows (a task's end) off disk until its next change.  Without
-        a running loop (direct-call tests) the next change retries.'''
+        last rows (a task's end) off disk until its next change.  Its own
+        timer, so the notification flush of every other pool keeps its
+        window.  Without a running loop (direct-call tests) the pool's
+        next change retries.'''
         with self._rh_notify_lock:
-            self._dirty_pools.add((sid, name))
-            if self._rh_flush_scheduled:
+            self._persist_retry.add((sid, name))
+            if self._persist_retry_armed:
                 return
-            self._rh_flush_scheduled = True
+            self._persist_retry_armed = True
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             with self._rh_notify_lock:
-                self._rh_flush_scheduled = False
+                self._persist_retry_armed = False
             return
 
         async def _later():
             await asyncio.sleep(_PERSIST_RETRY_SEC)
-            self._flush_rh()
+            with self._rh_notify_lock:
+                self._persist_retry_armed = False
+                due = list(self._persist_retry)
+                self._persist_retry.clear()
+            for key in due:
+                ps = self._find_pool(*key)
+                if ps is not None:            # torn down meanwhile: done
+                    ps.persist()              # re-arms on failure
         loop.create_task(_later())
 
     def _schedule_rh_flush(self, delay: float) -> None:
@@ -4406,15 +4441,7 @@ class PluginTaskDispatcher(Plugin):
         for sid, name in dirty:
             ps = self._find_pool(sid, name)
             if ps is not None:            # a torn-down pool needs no persist
-                try:
-                    ps.persist()
-                except Exception:
-                    # one pool's store (locked, I/O error) must not cost
-                    # every pool its buffered notifications; its rows stay
-                    # dirty and are retried
-                    log.exception('[%s] persist of pool %s/%s failed',
-                                  self.instance_name, sid, name)
-                    self._retry_persist(sid, name)
+                ps.persist()              # never raises: retried
 
         if not batch:
             return

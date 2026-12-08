@@ -244,29 +244,34 @@ class TestMigration:
         assert set(payload['pilots']) == {'p.1'}
 
     def test_a_failed_persist_is_retried(self, tmp_path):
-        """An idle pool's last rows must not stay off disk."""
+        """A store error does not raise into the caller; the pool is
+        persisted again on its own timer, and other pools' notification
+        flushes keep their window meanwhile."""
         import asyncio
         from unittest.mock import patch
         import radical.orbit.plugin_task_dispatcher as mod
         plugin = _make_plugin(tmp_path)
         ps = plugin._materialise_pool(_SID, _cfg())
-        calls, real = [], ps.persist
+        calls, real = [], ps.store.write
 
-        def flaky():
+        def flaky(*a, **kw):
             calls.append(1)
             if len(calls) == 1:
                 raise OSError('disk I/O error')
-            return real()
+            return real(*a, **kw)
 
         async def drive():
-            with patch.object(ps, 'persist', side_effect=flaky), \
-                    patch.object(mod, '_PERSIST_RETRY_SEC', 0.01):
-                plugin._dirty_pools.add((_SID, 'cpu'))
-                plugin._flush_rh()
-                await asyncio.sleep(0.1)
+            with patch.object(ps.store, 'write', side_effect=flaky), \
+                    patch.object(mod, '_PERSIST_RETRY_SEC', 0.05):
+                ps.tasks['t.1'] = _task('t.1', TASK_QUEUED)
+                assert ps.persist() == 0              # failed, no raise
+                assert ps.tasks['t.1']._dirty
+                assert not plugin._rh_flush_scheduled
+                await asyncio.sleep(0.2)
         asyncio.run(drive())
         assert len(calls) == 2
-        assert (_SID, 'cpu') not in plugin._dirty_pools
+        assert not ps.tasks['t.1']._dirty
+        assert ps.store.load_task('t.1') is not None
 
     def test_a_locked_database_is_not_set_aside(self, tmp_path):
         """'database is locked' is not damage: the error propagates and
