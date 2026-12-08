@@ -306,8 +306,12 @@ class _DispatcherAPI:
     async def del_member(self, sid: str, pool: str, member_id: str, *,
                          cancel_tasks: bool = False,
                          force: bool = False,
-                         fail_unsatisfiable: bool = True) -> dict:
+                         fail_unsatisfiable: bool = True,
+                         retire: bool = True) -> dict:
         '''Remove one member; returns the drain counters.
+
+        ``retire=False`` keeps the member's pilots charged against its
+        budget (a detach: the same membership comes back).
 
         The flags travel in the **body**, not the query string: the plugin
         host's ``handle_request`` takes no query string, so ``?force=true``
@@ -315,7 +319,8 @@ class _DispatcherAPI:
         '''
         body = {'cancel_tasks'      : bool(cancel_tasks),
                 'force'             : bool(force),
-                'fail_unsatisfiable': bool(fail_unsatisfiable)}
+                'fail_unsatisfiable': bool(fail_unsatisfiable),
+                'retire'            : bool(retire)}
         return await self._call('DELETE',
                                 f'pool/{sid}/{pool}/members/{member_id}', body)
 
@@ -2443,7 +2448,7 @@ class PluginFederation(Plugin):
             await self._dispatcher.del_member(
                 FED_SESSION_SID, member.pool_name,
                 member.member_id, cancel_tasks=False,
-                force=True, fail_unsatisfiable=False)
+                force=True, fail_unsatisfiable=False, retire=False)
         except Exception as e:
             log.info('[%s] detach %s: %s',
                      self.instance_name, member.member_id, e)

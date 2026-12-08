@@ -2104,7 +2104,13 @@ class PluginTaskDispatcher(Plugin):
         Body (all optional)::
 
             {"cancel_tasks": false, "force": false,
-             "fail_unsatisfiable": true}
+             "fail_unsatisfiable": true, "retire": true}
+
+        ``retire`` (default ``true``) ends the member's budget with its
+        membership: its pilots are marked ``retired`` and a re-join starts
+        from the budget it declares.  ``false`` keeps them charged -- the
+        federation's detach of a lost endpoint, which re-attaches the same
+        membership when the endpoint is back.
 
         Flags travel in the **body**, not the query string: the
         dispatcher's own HTTP surface routes on the path alone, so a
@@ -2132,6 +2138,7 @@ class PluginTaskDispatcher(Plugin):
         cancel_tasks       = bool(body.get('cancel_tasks', False))
         force              = bool(body.get('force', False))
         fail_unsatisfiable = bool(body.get('fail_unsatisfiable', True))
+        retire             = bool(body.get('retire', True))
 
         if mid not in ps.config.members:
             raise HTTPException(status_code=404,
@@ -2154,10 +2161,12 @@ class PluginTaskDispatcher(Plugin):
         ps.config.members.pop(mid)
         ps.config.reproject()
         # The member's budget ends with its membership: a re-join declares
-        # a new one, which its old pilots must not be charged against.
-        for pilot in ps.pilots.values():
-            if pilot.member_id == mid:
-                pilot.retired = True
+        # a new one, which its old pilots must not be charged against.  A
+        # detach (``retire: false``) keeps the membership's pilots charged.
+        if retire:
+            for pilot in ps.pilots.values():
+                if pilot.member_id == mid:
+                    pilot.retired = True
         try:
             ps.policy.on_member_removed(mid)
         except Exception as e:
@@ -3108,8 +3117,11 @@ class PluginTaskDispatcher(Plugin):
         if adopt:
             # There is exactly one endpoint to adopt, so a second call
             # while a record for it is live would create a second pilot
-            # bound to the same child endpoint name.
-            live = pool_state.live_pilots_for(member.member_id)
+            # bound to the same child endpoint name.  A retired pilot of an
+            # earlier membership counts here too: it holds the endpoint
+            # until its cancel is through, and the next tick adopts anew.
+            live = [p for p in pool_state.live_pilots()
+                    if p.member_id == member.member_id]
             if live:
                 # the live pilot need not be an adopted one: a member
                 # re-declared from ``submit`` to ``endpoint`` keeps its
@@ -4113,8 +4125,10 @@ class PluginTaskDispatcher(Plugin):
     @staticmethod
     def _paused(ps: PoolState, pilot: PilotRecord) -> bool:
         '''Whether *pilot* is paused for liveness or an orphan cancel -- not
-        because its member is being removed.'''
+        because its member is being (or was) removed: a ``retired`` pilot
+        stays closed even after its member re-joined.'''
         return pilot.state == PILOT_ACTIVE and not pilot.accepting_new_tasks \
+            and not pilot.retired \
             and (not pilot.member_id or pilot.member_id in ps.config.members)
 
     def _unpause(self, ps: PoolState, pilot: PilotRecord) -> None:

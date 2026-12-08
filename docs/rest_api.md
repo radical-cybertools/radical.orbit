@@ -373,7 +373,8 @@ next housekeeping tick applies the new member's `min_pilots` floor.
 Flags travel in the **JSON body**, not the query string:
 
 ```json
-{"cancel_tasks": false, "force": false, "fail_unsatisfiable": true}
+{"cancel_tasks": false, "force": false, "fail_unsatisfiable": true,
+ "retire": true}
 ```
 
 An empty body means the defaults above.  Returns
@@ -398,6 +399,13 @@ than waiting a tick.
 - `force` is required to remove the **last** member; otherwise `409`.
   A member-less class pool persists and replays; it just cannot run
   anything until a member is added back.
+- `retire` (default `true`) ends the member's node-hour budget with its
+  membership: its pilots are marked `retired`, and a re-join (same
+  `member_id`) is charged only for the pilots of the new join.  A retired
+  pilot still live (its cancel pending) is never un-paused, and holds an
+  adopted endpoint until it ends.  Pass `false` when the same membership
+  comes back (the federation's detach of a lost endpoint): its pilots stay
+  charged.  The pool total (`node_hours_used`) counts every pilot.
 - `404` for an unknown session, pool or member; `409` for a non-class pool.
 
 ### Pool summaries
