@@ -702,30 +702,14 @@ class PoolState:
             else [p for p in self.pilots.values() if p.member_id == mid]
         return sorted(pilots, key=lambda p: p.submitted_at)
 
-    def charged_pilots(self, mid: str) -> list[PilotRecord]:
-        '''Return the pilots charged to the member's current budget.
-
-        The budget is the one declared with the member's current join
-        (``PoolMember.joined_at``), so it is charged for every pilot of the
-        member that was alive at or after that join: live, or finished at
-        or after it -- also a pilot an earlier join started, which then
-        served this one (adoption reuses a live pilot).  A pilot that ended
-        before the join belongs to an earlier membership.  A member without
-        a ``joined_at`` is charged every pilot, as before.
-        '''
-        member = self.member(mid)
-        mine   = self.pilot_history(mid)
-        if member is None or member.joined_at is None:
-            return mine
-        return [p for p in mine if p.finished_at is None
-                or p.finished_at >= member.joined_at]
-
     def member_budget_left(self, mid: str,
                            now: float | None = None) -> float | None:
         '''Return the member's remaining node-hours, or ``None`` if unbounded.
 
-        Consumption counts the pilots of :meth:`charged_pilots`: a re-join
-        starts from the budget it declares.
+        Consumption counts the member's pilots from its ``joined_at`` on (all
+        of their time for a member without one): a re-join starts from the
+        budget it declares, and a pilot that crosses the join is charged
+        for its time after it only.
         '''
         member = self.member(mid)
         if member is None:
@@ -733,7 +717,8 @@ class PoolState:
         total = (member.budget or {}).get('node_hours')
         if not total:
             return None
-        return total - node_hours(self.charged_pilots(mid), now=now)
+        return total - node_hours(self.pilot_history(mid), now=now,
+                                  since=member.joined_at)
 
     def size_of(self, pilot: PilotRecord) -> PilotSize:
         '''Return the pilot's submit-time shape (backfilled at load).
@@ -2041,11 +2026,12 @@ class PluginTaskDispatcher(Plugin):
         has already forced the new declaration's bounds to 1/1 before the
         comparison, so whatever bounds it declared never differ.
 
-        ``joined_at`` names the membership.  A new value replaces it in
-        place when nothing else differs (a re-join whose earlier leave
-        never reached this dispatcher, or an upgraded federation's replay
-        adding it); pilots that ended before it stop counting against the
-        budget.  A re-POST without it keeps the existing one.
+        ``joined_at`` names the membership.  A later value replaces it in
+        place when nothing else differs (an upgraded federation's replay
+        adding it, a re-join with an identical declaration); the member's
+        budget is then charged from the new instant on.  A re-POST without
+        it, or with an earlier one (a stale replay), keeps the existing
+        value.  One more than a minute in the future is a 400.
 
         No pilot is submitted here — the next housekeeping tick applies
         the new member's ``min_pilots`` floor.  A member switched to
@@ -2069,10 +2055,19 @@ class PluginTaskDispatcher(Plugin):
         except PoolConfigError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
 
+        if member.joined_at is not None \
+                and member.joined_at > time.time() + 60:
+            raise HTTPException(
+                status_code=400,
+                detail=f"'joined_at' is in the future: {member.joined_at}")
+
         existing = ps.config.members.get(member.member_id)
         created  = existing is None
         if not created:
-            if member.joined_at is None:        # a re-POST without it
+            if existing.joined_at is not None and (
+                    member.joined_at is None
+                    or member.joined_at < existing.joined_at):
+                # no stamp, or a stale replay: the membership stays
                 member = replace(member, joined_at=existing.joined_at)
             if self._member_fingerprint(
                     replace(existing, pilot=member.pilot,
@@ -4559,7 +4554,7 @@ class PluginTaskDispatcher(Plugin):
         '''
         mine    = ps.live_pilots_for(m.member_id)
         history = ps.pilot_history(m.member_id)
-        used    = node_hours(ps.charged_pilots(m.member_id), now=now)
+        used    = node_hours(history, now=now, since=m.joined_at)
         health  = ps.policy.member_health(m.member_id)
         left    = [max(0.0, p.walltime_deadline - now) for p in mine
                    if p.walltime_deadline]

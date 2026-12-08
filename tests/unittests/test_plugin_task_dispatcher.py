@@ -2930,7 +2930,7 @@ class TestClassPoolSummary:
         assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
 
     # one hour of a 1-node pilot = 1 node-hour; joins are placed around it
-    T_END = 1_800_000_000.0
+    T_END = round(time.time()) - 86400        # in the past: joins are checked
 
     @classmethod
     def _done_pilot(cls, ps, sid, pid='p.1', mid='m_x', end=None):
@@ -3015,11 +3015,22 @@ class TestClassPoolSummary:
         assert self._add(plugin, client, sid,
                          joined_at=None)['updated'] is False
         assert ps.member('m_x').joined_at == self.T_END + 30
+        # a stale replay with the earlier join time keeps the membership
+        assert self._add(plugin, client, sid,
+                         joined_at=self.T_END - 7200)['updated'] is False
+        assert ps.member('m_x').joined_at == self.T_END + 30
+
+    def test_a_joined_at_in_the_future_is_refused(self, tmp_path):
+        plugin, client, sid, ps = self._joined(tmp_path)
+        r = client.post(f'{plugin.namespace}/pool/{sid}/fed/members',
+                        json=_member('m_y', joined_at=time.time() + 3600))
+        assert r.status_code == 400
 
     def test_an_earlier_joins_live_pilot_is_charged_to_the_new_one(
             self, tmp_path):
         """A live pilot serves the membership now (adoption reuses it),
-        whatever join started it -- and stays charged once it ends."""
+        whatever join started it: charged for its time after the join,
+        also once it ends."""
         plugin, client, sid, ps = self._joined(tmp_path)
         old = self._done_pilot(ps, sid)
         old.state, old.finished_at = PILOT_ACTIVE, None
@@ -3027,9 +3038,10 @@ class TestClassPoolSummary:
         old.state, old.finished_at = PILOT_ACTIVE, None   # cancel pending
         self._add(plugin, client, sid, joined_at=self.T_END - 1800)
         assert ps.live_pilots_for('m_x') == [old]
-        assert self._left(ps) == pytest.approx(0.0, abs=0.02)
+        # charged from the join on: half an hour, plus the minute to now
+        assert self._left(ps) == pytest.approx(0.483, abs=0.01)
         old.state, old.finished_at = PILOT_DONE, self.T_END
-        assert self._left(ps) == pytest.approx(0.0, abs=0.01)
+        assert self._left(ps) == pytest.approx(0.5, abs=0.01)
         s = plugin._summarize_pool(ps, verbose=True)
         m = next(x for x in s['members'] if x['member_id'] == 'm_x')
         assert [p['pid'] for p in m['pilot_history']] == [old.pid]

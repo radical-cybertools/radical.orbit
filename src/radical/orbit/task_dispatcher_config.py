@@ -144,8 +144,8 @@ class PoolMember:
     ``joined_at`` identifies the membership: the epoch of the join that
     declared it (the federation sends its resource's join time).  The
     member's node-hour ``budget`` is that join's: it is charged for the
-    member's pilots alive at or after ``joined_at``
-    (``PoolState.charged_pilots``).  A re-attach of the same membership
+    member's pilot time from ``joined_at`` on (``node_hours(since=)``).  A
+    re-attach of the same membership
     re-sends the same value; ``None`` (a member declared without one)
     charges every pilot of the member, as before.  Budget accounting only:
     liveness, adoption and pilot bounds see every pilot of the member.

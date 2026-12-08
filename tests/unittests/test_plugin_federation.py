@@ -15,6 +15,7 @@ Two layers:
 """
 
 import asyncio
+import dataclasses
 import concurrent.futures
 import json
 import logging
@@ -2596,6 +2597,11 @@ class TestCoHosted:
                     _alloc_body(name='local', budget={'node_hours': 10.0}))
         ps  = td._pool_states[FED_SESSION_SID]['fed-cpu']
         now = time.time()
+        # the budget is charged from the join on: date the join back to
+        # before this hour-old pilot
+        member = ps.config.members['local.default']
+        ps.config.members['local.default'] = dataclasses.replace(
+            member, joined_at=now - 3700)
         ps.pilots['p.1'] = PilotRecord(
             pid='p.1', pool='fed-cpu', owning_sid=FED_SESSION_SID,
             size_key='default', rhapsody_backend='concurrent',
