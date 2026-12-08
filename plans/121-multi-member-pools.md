@@ -1124,7 +1124,8 @@ Unit, per module (all under `tests/unittests/`, existing files):
   member without `force`, and **drains** (a sibling member's ACTIVE pilot
   picks the re-queued task up without waiting for a tick);
   `cwd` optional for a class pool and assigned at dispatch; a rhapsody-dialect
-  task still requires a cwd; `stage_in` with **no record** behaves exactly as
+  task needs none (its dict is forwarded verbatim and runs where the pilot's
+  rhapsody session runs it; changed after plan 121); `stage_in` with **no record** behaves exactly as
   today, `stage_in`/`stage_out` 409 for an unplaced task and for a non-shared
   member; `inputs_b64` spools into `<state_dir>/inputs/<task_id>/` and lands
   in `TaskRecord.spooled` (not `inputs`), is copied into a shared-FS cwd and

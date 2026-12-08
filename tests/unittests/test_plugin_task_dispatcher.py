@@ -2445,7 +2445,7 @@ class TestCwdAtDispatch:
         rh = MagicMock()
         rh.submit_tasks = MagicMock(return_value=[])
 
-        async def drive():
+        async def drive(tc):
             with patch.object(plugin, '_get_rhapsody_client',
                               new=AsyncMock(return_value=rh)), \
                  patch.object(ps.policy, 'pick_dispatch',
@@ -2453,7 +2453,7 @@ class TestCwdAtDispatch:
                                   ((t, pilot) for t in _ps.pending_queue()),
                                   None)):
                 r = await asyncio.to_thread(
-                    client.post, f'{plugin.namespace}/submit_rh/{sid}',
+                    tc.post, f'{plugin.namespace}/submit_rh/{sid}',
                     json={'tasks': [_dialect_td('t.1', pool='fed')]})
                 for _ in range(100):
                     if rh.submit_tasks.called:
@@ -2461,7 +2461,10 @@ class TestCwdAtDispatch:
                     await asyncio.sleep(0.01)
                 return r
 
-        r = asyncio.run(drive())
+        # one portal loop for the whole test: the dispatch task the submit
+        # creates on it must outlive the request
+        with TestClient(plugin._app) as tc:
+            r = asyncio.run(drive(tc))
         assert r.status_code == 200, r.text
         assert r.json() == [{'uid': 't.1', 'state': TASK_QUEUED}]
         assert ps.tasks['t.1'].state == TASK_RUNNING
