@@ -708,8 +708,11 @@ async def test_two_clients_receive_only_their_session(make_broker):
         await asyncio.sleep(0.05)
 
         for name, sid, n in (('c1', 'sid-1', 40), ('c2', 'sid-2', 10)):
+            # only event frames are counted: a coalesced topology
+            # broadcast of the registrations above may land after the
+            # clear (seen on a loaded CI runner)
             evs = [m for m in ws[name].msgs() if m.kind == 'event']
-            assert len(ws[name].sent) == len(evs) == n
+            assert len(evs) == n
             assert {e.session for e in evs} == {sid}
             seqs = [e.seq for e in evs]                     # no gaps
             assert seqs == list(range(seqs[0], seqs[0] + n))

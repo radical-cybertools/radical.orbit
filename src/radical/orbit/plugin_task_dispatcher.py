@@ -2621,15 +2621,20 @@ class PluginTaskDispatcher(Plugin):
                     status_code=400,
                     detail='inputs_b64 is only supported for pool-mode '
                            'exec tasks')
-            if ps.config.multi_member and not td.get('cwd'):
-                # The dispatcher assigns a cwd at dispatch for exec-style
-                # tasks only: a rhapsody task dict is forwarded verbatim
-                # and never rewritten.
+            if ps.config.multi_member and td.get('executable') \
+                    and not td.get('cwd'):
+                # As before for executable tasks: the dispatcher assigns a
+                # cwd at dispatch for exec-style tasks only, and a rhapsody
+                # task dict is forwarded verbatim and never rewritten.
+                # Other tasks (function, prompt) are accepted as in a
+                # single-member pool: they run in the child endpoint's
+                # working directory.
                 raise HTTPException(
                     status_code=400,
-                    detail="rhapsody-dialect tasks must carry an explicit "
-                           "'cwd'; the dispatcher assigns one only for "
-                           "exec-style tasks")
+                    detail="rhapsody-dialect executable tasks must carry "
+                           "an explicit 'cwd' in a class pool; the "
+                           "dispatcher assigns one only for exec-style "
+                           "tasks")
             grouped.setdefault(pool_name, []).append((td, req))
 
         now  = time.time()
