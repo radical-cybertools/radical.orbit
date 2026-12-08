@@ -44,7 +44,7 @@ import tempfile
 import threading
 import time
 
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -351,15 +351,8 @@ def records_from(data: dict | None, record_cls: type) -> dict[str, Any]:
 
 
 def records_to(records: dict[str, Any]) -> dict[str, dict]:
-    '''Serialise a ``{id: record}`` map to plain dicts for persistence.
-
-    Shallow on purpose: the records hold no nested dataclasses, and the
-    dicts only live until the JSON encoder has read them, so the recursive
-    deep copy ``asdict`` makes of every list and dict (a task's
-    ``task_dict`` above all) is pure cost on every ledger rewrite.
-    '''
-    return {rec_id: {f.name: getattr(rec, f.name) for f in dataclasses.fields(rec)}
-            for rec_id, rec in records.items()}
+    '''Serialise a ``{id: record}`` map to plain dicts for persistence.'''
+    return {rec_id: asdict(rec) for rec_id, rec in records.items()}
 
 
 # ---------------------------------------------------------------------------
@@ -573,10 +566,18 @@ class PoolStore:
             # not damage, and the good file stays where it is.
             if type(e) is not sqlite3.DatabaseError:
                 raise
-            self._set_aside(e)
-            if legacy.is_file():           # the legacy ledger still holds it
-                self._migrate(legacy)
-            return self._load()
+            return self._recover(e, legacy)
+        except (ValueError, TypeError) as e:
+            # a row that does not decode: damage too
+            return self._recover(e, legacy)
+
+    def _recover(self, err: Exception, legacy: Path) -> dict:
+        '''Set a damaged store aside and load from scratch (or from the
+        legacy file beside it).'''
+        self._set_aside(err)
+        if legacy.is_file():           # the legacy ledger still holds it
+            self._migrate(legacy)
+        return self._load()
 
     def _set_aside(self, err: Exception) -> None:
         '''Move a damaged ``state.db`` (and its journal) out of the way.'''

@@ -360,6 +360,20 @@ class TestMigration:
         (state_dir / 'state.db').write_bytes(b'')       # no schema yet
         assert PoolStore.read_header(state_dir)['config'] == {'name': 'cpu'}
 
+    def test_a_row_that_does_not_decode_is_damage(self, tmp_path):
+        import sqlite3
+        state_dir = tmp_path / 'pool'
+        store = PoolStore(state_dir)
+        store.write(meta={'config': {'name': 'cpu'}})
+        store.close()
+        conn = sqlite3.connect(str(state_dir / 'state.db'))
+        conn.execute("UPDATE meta SET value = '{broken' WHERE key = 'config'")
+        conn.commit()
+        conn.close()
+        assert PoolStore(state_dir).load()['config'] is None
+        assert any(p.name.startswith('state.db.corrupt-')
+                   for p in state_dir.iterdir())
+
     def test_a_late_write_after_close_keeps_no_connection(self, tmp_path):
         store = PoolStore(tmp_path / 'pool')
         store.write(tasks=[_task('t.1', TASK_QUEUED)])

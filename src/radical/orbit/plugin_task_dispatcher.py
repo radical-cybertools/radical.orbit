@@ -2511,7 +2511,12 @@ class PluginTaskDispatcher(Plugin):
         )
         undo = {task_id: pool_state.tasks.get(task_id)}
         pool_state.tasks[task_id] = record
-        self._persist_ack(pool_state, undo)
+        try:
+            self._persist_ack(pool_state, undo)
+        except HTTPException:
+            if spooled and undo[task_id] is None:
+                pool_state.drop_spool(task_id)   # no record owns it now
+            raise
 
         self._dispatch_notify('task_status', self._task_dict(record))
 
@@ -2978,7 +2983,7 @@ class PluginTaskDispatcher(Plugin):
         # conditional on a record existing: this route has always staged
         # into the pool scratch for *any* id, before any submit, and that
         # is relied upon.
-        rec = pool_state.get_task(task_id)
+        rec = self._lookup(pool_state.get_task, task_id)
         self._check_broker_local(pool_state, rec)
 
         # An empty ``cwd`` means the record cannot say where the task will
@@ -3017,7 +3022,7 @@ class PluginTaskDispatcher(Plugin):
         self._check_filename(filename)
 
         for ps in self._pool_states.get(sid, {}).values():
-            rec = ps.get_task(task_id)
+            rec = self._lookup(ps.get_task, task_id)
             if rec is None:
                 continue
             self._check_broker_local(ps, rec)
@@ -3575,7 +3580,13 @@ class PluginTaskDispatcher(Plugin):
             for uid, (sid, pool, tid) in list(self._uid_to_task.items()):
                 if (sid, pool) != here:
                     continue
-                t = pool_state.get_task(tid)
+                try:
+                    t = pool_state.get_task(tid, strict=True)
+                except sqlite3.Error:
+                    # unreadable: cancel it anyway -- a uid that is not
+                    # this pilot's is a no-op in its session
+                    uids.append(uid)
+                    continue
                 if t is not None and t.pilot_id == record.pid \
                         and t.rhapsody_uid == uid:
                     uids.append(uid)
@@ -4453,10 +4464,12 @@ class PluginTaskDispatcher(Plugin):
     @staticmethod
     def _persist_ack(pool_state: PoolState,
                      undo: dict[str, TaskRecord | None]) -> None:
-        '''Persist before a submit is acknowledged.  On a store error the
-        submit's records are taken back (*undo* maps each task id to the
-        record it replaced, or ``None``) and the answer is a 503: the task
-        is not accepted, will not run, and a resubmit tries again.'''
+        '''Persist before a submit is acknowledged.  On a store error this
+        pool's new records are taken back (*undo* maps each task id to the
+        record it replaced, or ``None``) and the answer is a 503: they are
+        not accepted and will not run.  In a ``submit_rh`` batch the pools
+        before this one were accepted and run; the detail says so, and a
+        resubmit of the same uids attaches to them.'''
         try:
             pool_state.persist(strict=True)
         except Exception as e:
@@ -4467,7 +4480,10 @@ class PluginTaskDispatcher(Plugin):
                     pool_state.tasks[tid] = prev
             raise HTTPException(
                 status_code=503,
-                detail=f'pool state not persisted: {e}') from e
+                detail=f'pool {pool_state.config.name!r}: state not '
+                       f'persisted ({e}); its tasks are not accepted -- '
+                       f'tasks of other pools in the same request may '
+                       f'be; resubmit the same uids') from e
 
     @staticmethod
     def _lookup(fn, arg):
