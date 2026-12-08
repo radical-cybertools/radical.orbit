@@ -906,8 +906,10 @@ broker `mkdir`s a task cwd **only when the placed member declares
    **Rhapsody-dialect tasks are excluded**: `_route_submit_rh`
    (`:1097-1170`) carries `cwd` inside the opaque `task_dict`, which is
    forwarded verbatim (`:1786-1787`) and never rewritten. Executable ones
-   keep requiring a cwd from the client, and the 400 message says so; a
-   function task needs none (changed after this plan: DT engine tasks are
+   keep requiring a cwd from the client (top-level or in
+   `task_backend_specific_kwargs`), and the 400 message says so; other
+   dialect tasks (function, prompt) need none and run in the member's
+   session directory (changed after this plan: DT engine tasks are
    function tasks). (Their `requirements` *are* validated, §4.4.)
 3. **Directory creation.** `shared_fs: true` → the dispatcher creates the
    assigned cwd itself, in `_claim`, with

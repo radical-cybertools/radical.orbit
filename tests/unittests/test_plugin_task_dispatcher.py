@@ -2443,6 +2443,17 @@ class TestCwdAtDispatch:
             'tasks': [{'uid': 't.2', 'pool': 'fed', 'cwd': '/s/t.2',
                        'executable': 'sim'}]})
         assert r.status_code == 200, r.text
+        # a null 'function' key does not make it a function task
+        r = client.post(f'{plugin.namespace}/submit_rh/{sid}', json={
+            'tasks': [{'uid': 't.3', 'pool': 'fed', 'executable': 'sim',
+                       'function': None}]})
+        assert r.status_code == 400
+        # the backend-specific cwd counts; a prompt task needs none
+        r = client.post(f'{plugin.namespace}/submit_rh/{sid}', json={
+            'tasks': [{'uid': 't.4', 'pool': 'fed', 'executable': 'sim',
+                       'task_backend_specific_kwargs': {'cwd': '/s/t.4'}},
+                      {'uid': 't.5', 'pool': 'fed', 'prompt': 'hi'}]})
+        assert r.status_code == 200, r.text
 
     def test_rhapsody_dialect_without_cwd_runs_in_a_class_pool(
             self, tmp_path):
