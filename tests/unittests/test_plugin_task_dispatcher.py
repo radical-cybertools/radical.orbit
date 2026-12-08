@@ -2962,6 +2962,31 @@ class TestClassPoolSummary:
         s = plugin._summarize_pool(ps, verbose=True)
         assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
 
+    def test_a_rejoined_member_ignores_its_retired_live_pilot(
+            self, tmp_path):
+        """A pilot of the earlier join that is still live (its cancel not
+        yet through) is not the re-joined member's: the member neither
+        counts nor adopts it, while the pool still lists it as live."""
+        plugin, client, sid = _class_session(tmp_path, members=[
+            _member('m_x', budget={'node_hours': 1.0}), _member('m_y')])
+        ps  = _pool(plugin, sid, 'fed')
+        old = self._done_pilot(ps, sid)
+        old.state, old.finished_at = PILOT_ACTIVE, None
+        assert ps.live_pilots_for('m_x') == [old]
+        with patch.object(plugin, '_get_psij_client',
+                          new=AsyncMock(return_value=None)):
+            client.request(
+                'DELETE', f'{plugin.namespace}/pool/{sid}/fed/members/m_x',
+                json={})
+        assert old.retired is True
+        old.state, old.finished_at = PILOT_ACTIVE, None   # cancel pending
+        r = client.post(f'{plugin.namespace}/pool/{sid}/fed/members',
+                        json=_member('m_x', budget={'node_hours': 1.0}))
+        assert r.status_code == 200, r.text
+        assert ps.live_pilots_for('m_x') == []
+        assert old in ps.live_pilots()
+        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
+
     def test_a_reload_retires_finished_pilots_of_absent_members(
             self, tmp_path):
         """Pilots that finished before ``retired`` existed are retired on

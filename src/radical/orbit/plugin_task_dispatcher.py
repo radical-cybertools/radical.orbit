@@ -691,12 +691,15 @@ class PoolState:
         return self.config.member(mid)
 
     def live_pilots_for(self, mid: str) -> list[PilotRecord]:
-        '''Return this member's live pilots.
+        '''Return the live pilots of this member's current membership.
 
-        A legacy (and pre-121) :class:`PilotRecord` carries
-        ``member_id = ''`` -- the id its implicit member has.
+        A ``retired`` pilot belongs to an earlier membership: it is still
+        live while its cancel runs, but a re-joined member neither adopts
+        it nor counts it.  A legacy (and pre-121) :class:`PilotRecord`
+        carries ``member_id = ''`` -- the id its implicit member has.
         '''
-        return [p for p in self.live_pilots() if p.member_id == mid]
+        return [p for p in self.live_pilots()
+                if p.member_id == mid and not p.retired]
 
     def pilot_history(self, mid: str | None = None) -> list[PilotRecord]:
         '''Return this pool's pilot records, oldest first.
