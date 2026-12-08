@@ -938,7 +938,8 @@ class TaskDispatcherClient(PluginClient):
         re-POST is a ``created: False`` no-op, so a restart replay can just
         re-declare everything; one differing only in ``pilot`` and/or
         ``joined_at`` answers ``updated: True`` and takes the new values (a
-        declaration without ``joined_at`` keeps the existing one).
+        declaration without ``joined_at``, or with an earlier one, keeps
+        the existing value; one more than a minute in the future is a 400).
         Anything else differing (``end_time`` included) is a 409.
         '''
         self._require_session()
@@ -2067,12 +2068,6 @@ class PluginTaskDispatcher(Plugin):
                                   pool_name=name)
         except PoolConfigError as e:
             raise HTTPException(status_code=400, detail=str(e)) from e
-
-        if member.joined_at is not None \
-                and member.joined_at > time.time() + 60:
-            raise HTTPException(
-                status_code=400,
-                detail=f"'joined_at' is in the future: {member.joined_at}")
 
         existing = ps.config.members.get(member.member_id)
         created  = existing is None

@@ -432,6 +432,13 @@ class TestPilotMode:
             parse_pools(_class_pool_dict(members=[
                 _member_dict(joined_at=bad)]))
 
+    def test_a_joined_at_in_the_future_is_refused(self):
+        """It would charge the member's budget nothing."""
+        import time
+        with pytest.raises(PoolConfigError, match="in the future"):
+            parse_pools(_class_pool_dict(members=[
+                _member_dict(joined_at=time.time() + 3600)]))
+
     def test_an_end_time_of_zero_is_not_an_end_time(self):
         """It would cap every pilot deadline at the epoch."""
         with pytest.raises(PoolConfigError, match="'end_time'"):

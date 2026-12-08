@@ -32,6 +32,7 @@ only ever reads ``config.members``: one shape at runtime, two on the wire.
 
 import math
 import re
+import time
 
 from dataclasses import dataclass, field, asdict
 from typing import Any
@@ -647,6 +648,11 @@ def parse_member(d: Any, source: str, *, pool_name: str) -> PoolMember:
                 f"{source}: 'joined_at' must be a positive epoch or null, "
                 f"got {joined_at!r}")
         joined_at = float(joined_at)
+        # a future join would charge the budget nothing; a minute of slack
+        # for clock skew between federation and dispatcher hosts
+        if joined_at > time.time() + 60:
+            raise PoolConfigError(
+                f"{source}: 'joined_at' is in the future: {joined_at}")
 
     budget = d.get('budget', {})
     if not isinstance(budget, dict):
