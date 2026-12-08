@@ -337,19 +337,19 @@ so a GPU pilot on two different clusters can live in the same pool:
 - `budget` is `{}` or `{"node_hours": <positive number>}` — allocations are
   per site, so budgets are per member.
 - `joined_at` (optional, a finite positive epoch) names the membership:
-  the budget is that join's.  Charged to it are every live pilot of the
-  member and the finished pilots started under the same `joined_at`; a
-  finished pilot of an earlier join (or an unstamped one from before the
-  field) is not.  A re-join with a new `joined_at` therefore starts from
-  the budget it declares; a re-attach of the same membership re-sends the
-  same value and keeps its consumption.  A re-POST with a new stamp
-  updates the member in place (a re-join whose leave never arrived); one
-  that adds a stamp to an unstamped member also stamps that member's
-  unstamped pilots; one without a stamp keeps the existing one.  Without a
-  stamp every pilot of the member is charged.  Budget accounting only:
-  `pilot_history`, liveness, adoption and `max_pilots` see every pilot of
-  the member.  The pool total (`node_hours_used`) counts every pilot.  The
-  federation sends its resource's join time.
+  the budget is that join's.  Charged to it is every pilot of the member
+  alive at or after `joined_at` (live, or finished at or after it, also
+  one an earlier join started); a pilot that ended before it belongs to
+  an earlier membership.  A re-join with a new `joined_at` therefore
+  starts from the budget it declares; a re-attach of the same membership
+  re-sends the same value and keeps its consumption.  A re-POST that
+  differs only in `joined_at` (or `pilot`) updates the member in place (a
+  re-join whose leave never arrived, or the stamp added); one without
+  `joined_at` keeps the existing value.  Without it every pilot of the
+  member is charged.  Budget accounting only: `pilot_history`, liveness,
+  adoption and `max_pilots` see every pilot of the member.  The pool total
+  (`node_hours_used`) counts every pilot.  The federation sends its
+  resource's join time.
 - `shared_fs` says whether the broker host and the member see the same
   `scratch_base`.  When false the dispatcher never touches `scratch_base`
   locally; a task's inputs travel to the pilot through its own `staging`

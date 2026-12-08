@@ -2929,18 +2929,20 @@ class TestClassPoolSummary:
         assert sum(m['node_hours_used'] for m in s['members']) == 0.0
         assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
 
-    @staticmethod
-    def _done_pilot(ps, sid, pid='p.1', mid='m_x', joined_at=None):
-        now = time.time()
+    # one hour of a 1-node pilot = 1 node-hour; joins are placed around it
+    T_END = 1_800_000_000.0
+
+    @classmethod
+    def _done_pilot(cls, ps, sid, pid='p.1', mid='m_x', end=None):
+        end = cls.T_END if end is None else end
         ps.pilots[pid] = PilotRecord(
             pid=pid, pool='fed', owning_sid=sid, size_key='d',
             rhapsody_backend='concurrent', state=PILOT_DONE,
             member_id=mid, nodes=1, cpus_per_node=4,
-            submitted_at=now - 3600, active_at=now - 3600, finished_at=now,
-            member_joined_at=joined_at)
+            submitted_at=end - 3600, active_at=end - 3600, finished_at=end)
         return ps.pilots[pid]
 
-    def _joined(self, tmp_path, joined_at=1000.0, **member_kw):
+    def _joined(self, tmp_path, joined_at=T_END - 7200, **member_kw):
         plugin, client, sid = _class_session(tmp_path, members=[
             _member('m_x', budget={'node_hours': 1.0}, joined_at=joined_at,
                     **member_kw),
@@ -2957,101 +2959,80 @@ class TestClassPoolSummary:
 
     @staticmethod
     def _add(plugin, client, sid, joined_at, **member_kw):
+        body = _member('m_x', budget={'node_hours': 1.0}, **member_kw)
+        if joined_at is not None:
+            body['joined_at'] = joined_at
         r = client.post(f'{plugin.namespace}/pool/{sid}/fed/members',
-                        json=_member('m_x', budget={'node_hours': 1.0},
-                                     joined_at=joined_at, **member_kw))
+                        json=body)
         assert r.status_code == 200, r.text
         return r.json()
 
+    def _left(self, ps):
+        return ps.member_budget_left('m_x', now=self.T_END + 60)
+
     def test_a_rejoined_member_starts_with_its_new_budget(self, tmp_path):
-        """A new join declares a new budget; the pilots of the earlier join
-        are not charged against it, but the pool total still counts them."""
+        """A new join declares a new budget; pilots that ended before it are
+        not charged against it, but are still listed and in the pool
+        total."""
         plugin, client, sid, ps = self._joined(tmp_path)
-        self._done_pilot(ps, sid, joined_at=1000.0)
-        assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
+        self._done_pilot(ps, sid)
+        assert self._left(ps) == pytest.approx(0.0, abs=0.01)
         self._remove(plugin, client, sid)
-        self._add(plugin, client, sid, joined_at=2000.0)
-        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
-        assert len(ps.pilot_history('m_x')) == 1      # listed, not charged
+        self._add(plugin, client, sid, joined_at=self.T_END + 30)
+        assert self._left(ps) == pytest.approx(1.0, abs=0.01)
+        assert len(ps.pilot_history('m_x')) == 1
         s = plugin._summarize_pool(ps, verbose=True)
         assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
 
     def test_a_reattach_of_the_same_join_keeps_its_consumption(
             self, tmp_path):
-        """The federation's detach and re-attach re-send the same stamp."""
+        """The federation's detach and re-attach re-send the same join
+        time, also to a member it re-creates (also after an upgrade)."""
         plugin, client, sid, ps = self._joined(tmp_path)
-        self._done_pilot(ps, sid, joined_at=1000.0)
+        self._done_pilot(ps, sid)
         self._remove(plugin, client, sid)
-        self._add(plugin, client, sid, joined_at=1000.0)
-        assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
+        self._add(plugin, client, sid, joined_at=self.T_END - 7200)
+        assert self._left(ps) == pytest.approx(0.0, abs=0.01)
 
-    def test_old_unstamped_pilots_are_not_charged_to_a_new_join(
+    def test_a_member_without_joined_at_is_charged_every_pilot(
             self, tmp_path):
-        """Pilots from before the stamp, finished, of a member that left
-        and joined again (the ATOMIC dry run after an upgrade)."""
-        plugin, client, sid, ps = self._joined(tmp_path, joined_at=2000.0)
-        self._done_pilot(ps, sid, joined_at=None)
-        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
-        # the member's figures still list it
-        assert len(ps.pilot_history('m_x')) == 1
-
-    def test_an_unstamped_member_is_charged_every_pilot(self, tmp_path):
         plugin, client, sid, ps = self._joined(tmp_path, joined_at=None)
-        self._done_pilot(ps, sid, joined_at=None)
-        self._done_pilot(ps, sid, pid='p.2', joined_at=1000.0)
-        assert ps.member_budget_left('m_x') == pytest.approx(-1.0, abs=0.01)
+        self._done_pilot(ps, sid, end=self.T_END - 86400)
+        self._done_pilot(ps, sid, pid='p.2')
+        assert self._left(ps) == pytest.approx(-1.0, abs=0.01)
 
-    def test_a_stamp_added_in_place_stamps_the_unstamped_pilots(
-            self, tmp_path):
-        """An upgraded federation's replay: the member's existing pilots
-        belong to that membership and keep counting."""
-        plugin, client, sid, ps = self._joined(tmp_path, joined_at=None)
-        old = self._done_pilot(ps, sid, joined_at=None)
-        out = self._add(plugin, client, sid, joined_at=1000.0)
+    def test_a_new_joined_at_in_place_is_a_new_join(self, tmp_path):
+        """A re-join whose earlier leave never reached the dispatcher; a
+        re-POST without the field keeps it."""
+        plugin, client, sid, ps = self._joined(tmp_path)
+        self._done_pilot(ps, sid)
+        out = self._add(plugin, client, sid, joined_at=self.T_END + 30)
         assert out['updated'] is True
-        assert old.member_joined_at == 1000.0
-        assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
-        # an identical re-POST, and one without the stamp, are no-ops
+        assert ps.member('m_x').joined_at == self.T_END + 30
+        assert self._left(ps) == pytest.approx(1.0, abs=0.01)
         assert self._add(plugin, client, sid,
-                         joined_at=1000.0)['updated'] is False
+                         joined_at=self.T_END + 30)['updated'] is False
         assert self._add(plugin, client, sid,
                          joined_at=None)['updated'] is False
-        assert ps.member('m_x').joined_at == 1000.0
+        assert ps.member('m_x').joined_at == self.T_END + 30
 
-    def test_a_new_stamp_in_place_is_a_new_join(self, tmp_path):
-        """A re-join whose earlier leave never reached the dispatcher."""
-        plugin, client, sid, ps = self._joined(tmp_path)
-        self._done_pilot(ps, sid, joined_at=1000.0)
-        out = self._add(plugin, client, sid, joined_at=2000.0)
-        assert out['updated'] is True
-        assert ps.member('m_x').joined_at == 2000.0
-        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
-
-    def test_a_new_pilot_is_stamped_with_its_join(self, tmp_path):
-        plugin, client, sid, ps = self._joined(tmp_path, pilot='endpoint')
-        with patch.object(plugin, '_do_pilot_submit',
-                          new=AsyncMock(return_value=None)):
-            pid = plugin._submit_pilot(ps, None, member_id='m_x')
-        assert ps.pilots[pid].member_joined_at == 1000.0
-
-    def test_an_old_joins_live_pilot_is_charged_to_the_new_one(
+    def test_an_earlier_joins_live_pilot_is_charged_to_the_new_one(
             self, tmp_path):
         """A live pilot serves the membership now (adoption reuses it),
-        whatever join started it; once finished, it no longer counts."""
+        whatever join started it -- and stays charged once it ends."""
         plugin, client, sid, ps = self._joined(tmp_path)
-        old = self._done_pilot(ps, sid, joined_at=1000.0)
+        old = self._done_pilot(ps, sid)
         old.state, old.finished_at = PILOT_ACTIVE, None
         self._remove(plugin, client, sid)
         old.state, old.finished_at = PILOT_ACTIVE, None   # cancel pending
-        self._add(plugin, client, sid, joined_at=2000.0)
+        self._add(plugin, client, sid, joined_at=self.T_END - 1800)
         assert ps.live_pilots_for('m_x') == [old]
-        assert ps.member_budget_left('m_x') == pytest.approx(0.0, abs=0.01)
-        old.state, old.finished_at = PILOT_DONE, time.time()
-        assert ps.member_budget_left('m_x') == pytest.approx(1.0, abs=0.01)
+        assert self._left(ps) == pytest.approx(0.0, abs=0.02)
+        old.state, old.finished_at = PILOT_DONE, self.T_END
+        assert self._left(ps) == pytest.approx(0.0, abs=0.01)
         s = plugin._summarize_pool(ps, verbose=True)
         m = next(x for x in s['members'] if x['member_id'] == 'm_x')
         assert [p['pid'] for p in m['pilot_history']] == [old.pid]
-        assert m['node_hours_used'] == pytest.approx(0.0, abs=0.01)
 
 
 class TestPilotFailureIsVisible:

@@ -706,19 +706,19 @@ class PoolState:
         '''Return the pilots charged to the member's current budget.
 
         The budget is the one declared with the member's current join
-        (``PoolMember.joined_at``).  Charged: every live pilot of the
-        member (it serves the membership now, whatever join started it),
-        and every finished one stamped with the current join.  A finished
-        pilot of an earlier join -- or unstamped, from before the stamp --
-        is not, unless the member itself carries no stamp: then every
-        pilot is charged, as before.
+        (``PoolMember.joined_at``), so it is charged for every pilot of the
+        member that was alive at or after that join: live, or finished at
+        or after it -- also a pilot an earlier join started, which then
+        served this one (adoption reuses a live pilot).  A pilot that ended
+        before the join belongs to an earlier membership.  A member without
+        a ``joined_at`` is charged every pilot, as before.
         '''
         member = self.member(mid)
         mine   = self.pilot_history(mid)
         if member is None or member.joined_at is None:
             return mine
-        return [p for p in mine if not p.is_terminal()
-                or p.member_joined_at == member.joined_at]
+        return [p for p in mine if p.finished_at is None
+                or p.finished_at >= member.joined_at]
 
     def member_budget_left(self, mid: str,
                            now: float | None = None) -> float | None:
@@ -938,9 +938,10 @@ class TaskDispatcherClient(PluginClient):
 
         Returns ``{pool, member, members, created, updated}``.  An identical
         re-POST is a ``created: False`` no-op, so a restart replay can just
-        re-declare everything; one differing only in ``pilot`` answers
-        ``updated: True`` and takes the new mode.  Anything else differing
-        (``end_time`` included) is a 409.
+        re-declare everything; one differing only in ``pilot`` and/or
+        ``joined_at`` answers ``updated: True`` and takes the new values (a
+        declaration without ``joined_at`` keeps the existing one).
+        Anything else differing (``end_time`` included) is a 409.
         '''
         self._require_session()
         resp = self._http.post(
@@ -2041,11 +2042,10 @@ class PluginTaskDispatcher(Plugin):
         comparison, so whatever bounds it declared never differ.
 
         ``joined_at`` names the membership.  A new value replaces it in
-        place: a re-join whose earlier leave never reached this dispatcher,
-        whose old finished pilots then stop counting against the budget.
-        Added to a member declared without one (an upgraded federation's
-        replay), it also stamps the member's unstamped pilots, which belong
-        to that membership.  A re-POST without it keeps the stamp.
+        place when nothing else differs (a re-join whose earlier leave
+        never reached this dispatcher, or an upgraded federation's replay
+        adding it); pilots that ended before it stop counting against the
+        budget.  A re-POST without it keeps the existing one.
 
         No pilot is submitted here — the next housekeeping tick applies
         the new member's ``min_pilots`` floor.  A member switched to
@@ -2092,12 +2092,6 @@ class PluginTaskDispatcher(Plugin):
 
         # a new member, or only ``pilot`` / ``joined_at`` differ: the new
         # one holds from the next tick on
-        if not created and existing.joined_at is None \
-                and member.joined_at is not None:
-            for p in ps.pilots.values():
-                if p.member_id == member.member_id \
-                        and p.member_joined_at is None:
-                    p.member_joined_at = member.joined_at
         ps.config.members[member.member_id] = member
         ps.config.reproject()
         ps.persist()
@@ -3156,7 +3150,6 @@ class PluginTaskDispatcher(Plugin):
             gpus_per_node    = size.gpus_per_node,
             # the stamp every later rule reads (see ``PilotRecord.adopted``)
             adopted          = adopt,
-            member_joined_at = member.joined_at,
         )
         if adopt:
             # Pre-bind the endpoint as its own child, exactly as
