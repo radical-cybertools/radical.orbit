@@ -2989,6 +2989,132 @@ class TestClassPoolSummary:
         assert s['node_hours_used'] == pytest.approx(1.0, abs=0.01)
 
 
+class TestPoolDetailSize:
+    """The verbose pool view must fit a transport frame however large the
+    pool's tasks are: its ``recent_tasks`` entries carry only the scalar
+    fields of a task and a bounded ``error``."""
+
+    # Far below the 4 MiB frame cap: the reply also carries pilots.
+    BOUND = 256 * 1024
+
+    def _fill(self, ps, sid, n=60, payload=120 * 1024, pool='cpu'):
+        # one set of large strings shared by every task: the view must
+        # stay small however large they are, not the test's heap
+        blob  = 'x' * payload
+        error = 'E' * payload
+        fn    = f'cloudpickle::{blob}'
+        now   = time.time()
+        for i in range(n):
+            ps.tasks[f't.{i}'] = TaskRecord(
+                task_id=f't.{i}', pool=pool, owning_sid=sid,
+                cmd=['python', '-c', blob], cwd=blob,
+                inputs=[blob], outputs=[blob], spooled=[blob],
+                requirements={'x': blob},
+                state=TASK_FAILED, arrival_ts=now + i, error=error,
+                task_dict={'uid': f't.{i}', 'function': fn})
+
+    def test_detail_reply_is_bounded(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _session_with_cpu(client, plugin, sid='A')
+        ps  = _pool(plugin, sid, 'cpu')
+        self._fill(ps, sid)
+
+        r = client.get(f'{plugin.namespace}/pool/{sid}/cpu')
+        assert r.status_code == 200
+        assert len(r.content) < self.BOUND, len(r.content)
+        recent = r.json()['recent_tasks']
+        assert len(recent) == 50
+        assert recent[0]['task_id'] == 't.59'       # newest first
+        assert recent[0]['state']   == TASK_FAILED
+        for key in ('task_dict', 'cmd', 'cwd', 'inputs', 'outputs',
+                    'spooled', 'requirements'):
+            assert key not in recent[0]
+        assert len(recent[0]['error']) == 1024
+        assert recent[0]['error_truncated'] is True
+
+        r = client.get(f'{plugin.namespace}/fleet/{sid}')
+        assert r.status_code == 200
+        assert len(r.content) < self.BOUND, len(r.content)
+
+    def test_short_error_is_kept(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _session_with_cpu(client, plugin, sid='A')
+        ps  = _pool(plugin, sid, 'cpu')
+        ps.tasks['t.0'] = TaskRecord(
+            task_id='t.0', pool='cpu', owning_sid=sid, cmd=['true'],
+            cwd='/s', state=TASK_FAILED, error='boom')
+        ps.tasks['t.1'] = TaskRecord(
+            task_id='t.1', pool='cpu', owning_sid=sid, cmd=['true'],
+            cwd='/s', arrival_ts=1.0)
+        recent = client.get(
+            f'{plugin.namespace}/pool/{sid}/cpu').json()['recent_tasks']
+        by_id = {t['task_id']: t for t in recent}
+        assert by_id['t.0']['error'] == 'boom'
+        assert by_id['t.0']['error_truncated'] is False
+        assert by_id['t.1']['error'] is None
+        assert by_id['t.1']['error_truncated'] is False
+
+    def test_non_string_error_is_rendered(self, tmp_path):
+        """The child's frame decides ``error``'s type; the view must not
+        fail on a number or a dict."""
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _session_with_cpu(client, plugin, sid='A')
+        ps  = _pool(plugin, sid, 'cpu')
+        ps.tasks['t.0'] = TaskRecord(
+            task_id='t.0', pool='cpu', owning_sid=sid, cmd=['true'],
+            cwd='/s', state=TASK_FAILED, error=42)
+        ps.tasks['t.1'] = TaskRecord(
+            task_id='t.1', pool='cpu', owning_sid=sid, cmd=['true'],
+            cwd='/s', state=TASK_FAILED, arrival_ts=1.0,
+            error={'msg': 'x' * 2000})
+        ps.tasks['t.2'] = TaskRecord(
+            task_id='t.2', pool='cpu', owning_sid=sid, cmd=['true'],
+            cwd='/s', state=TASK_FAILED, arrival_ts=2.0,
+            error={b'msg': 'x'})                 # not JSON-encodable
+        r = client.get(f'{plugin.namespace}/pool/{sid}/cpu')
+        assert r.status_code == 200, r.text
+        by_id = {t['task_id']: t for t in r.json()['recent_tasks']}
+        assert by_id['t.2']['error'] == "{b'msg': 'x'}"
+        assert by_id['t.0']['error'] == '42'
+        assert by_id['t.1']['error'].startswith('{"msg": "xxx')   # JSON
+        assert len(by_id['t.1']['error']) == 1024
+        assert by_id['t.1']['error_truncated'] is True
+
+    def test_fleet_with_many_pools_is_bounded(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        names  = [f'p{i}' for i in range(8)]
+        sid    = _register(client, plugin, body={
+            'sid': 'A', 'pools': [_pool_dict(name=n) for n in names]})
+        for n in names:
+            self._fill(_pool(plugin, sid, n), sid, n=50, payload=20 * 1024,
+                       pool=n)
+
+        r = client.get(f'{plugin.namespace}/fleet/{sid}')
+        assert r.status_code == 200
+        assert len(r.content) < 1024 * 1024, len(r.content)
+        for n in names:
+            assert len(r.json()['pools'][n]['recent_tasks']) == 50
+
+    def test_full_record_stays_available(self, tmp_path):
+        _, plugin = _make_plugin(tmp_path)
+        client = TestClient(plugin._app)
+        sid = _session_with_cpu(client, plugin, sid='A')
+        ps  = _pool(plugin, sid, 'cpu')
+        self._fill(ps, sid, n=1)
+
+        r = client.get(f'{plugin.namespace}/task/{sid}/t.0')
+        assert r.status_code == 200
+        t = r.json()
+        assert t['task_dict']['uid'] == 't.0'
+        assert len(t['error']) == 120 * 1024
+        # the summary view leaves the record itself alone
+        assert ps.tasks['t.0'].task_dict is not None
+
+
 class TestPilotFailureIsVisible:
     """A member whose every submit fails must not read as a healthy idle one.
 
