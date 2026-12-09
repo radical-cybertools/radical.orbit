@@ -695,6 +695,21 @@ def _endpoint_plugin(mock_psij, rt, executor='local', name='child-ep',
     return plugin, client, sid, job
 
 
+def test_submit_auto_executor_uses_the_detected_batch_system(mock_psij,
+                                                            monkeypatch):
+    '''``executor: auto`` resolves on the submitting endpoint to its own
+    batch system's psij executor (here: slurm).'''
+    from radical.orbit import plugin_psij as m
+    backend = MagicMock()
+    backend.psij_executor = 'slurm'
+    backend.default_custom_attributes.return_value = {}
+    monkeypatch.setattr(m.batch_system, 'detect_batch_system',
+                        lambda: backend)
+    rt = _FakeRuntime()
+    plugin, client, sid, job = _endpoint_plugin(mock_psij, rt, executor='auto')
+    assert mock_psij.JobExecutor.get_instance.call_args.args[0] == 'slurm'
+
+
 def test_cancel_endpoint_job_stops_endpoint_gracefully(mock_psij, monkeypatch):
     '''Endpoint connected: cancel sends the broker disconnect, the job ends
     on its own within the grace period, and no batch cancel is issued.'''
