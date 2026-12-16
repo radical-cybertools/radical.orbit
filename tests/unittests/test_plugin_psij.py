@@ -710,6 +710,24 @@ def test_submit_auto_executor_uses_the_detected_batch_system(mock_psij,
     assert mock_psij.JobExecutor.get_instance.call_args.args[0] == 'slurm'
 
 
+@pytest.mark.parametrize('queue, warns', [('debug', True), (None, False)])
+def test_submit_auto_without_batch_system_warns_for_a_queue(
+        mock_psij, monkeypatch, queue, warns):
+    '''``auto`` on a host without a batch system runs the job locally; a job
+    that names a batch queue gets a warning.'''
+    from radical.orbit import plugin_psij as m
+    monkeypatch.setattr(m.batch_system, 'detect_batch_system',
+                        m.batch_system.NullBatchSystem)
+    log = MagicMock()
+    monkeypatch.setattr(m, 'log', log)
+    session = m.PSIJSession('s.auto')
+    asyncio.run(session.submit_job(
+        {'executable': '/bin/true', 'attributes': {'queue_name': queue}},
+        'auto'))
+    assert mock_psij.JobExecutor.get_instance.call_args.args[0] == 'local'
+    assert log.warning.called is warns
+
+
 def test_cancel_endpoint_job_stops_endpoint_gracefully(mock_psij, monkeypatch):
     '''Endpoint connected: cancel sends the broker disconnect, the job ends
     on its own within the grace period, and no batch cancel is issued.'''
