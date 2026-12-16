@@ -76,15 +76,25 @@ export RADICAL_ORBIT_BROKER_TOKEN="<shared ingress token>"  # see "Ingress authe
 ```
 
 See the **Broker configuration** section below for the full
-precedence rules (CLI > env > file).
+precedence rules (CLI > env > file; the URL has no file).
 
 ### 1b. Ingress authentication (token)
 
 The broker requires a **shared bearer token** on its HTTP ingress and on the
 endpoint `/register` handshake — without it, anyone who can reach the broker
-could drive plugins (submit jobs, stage files). On first start the broker
-**generates a token** and writes it to `~/.radical/orbit/broker.token` (mode
-`0600`); the token itself is never printed — only its source/path is.  Same-host
+could drive plugins (submit jobs, stage files). Like the cert, the token is
+**operator-placed**: the broker never generates it and refuses to start without
+one (unless `--no-auth`).  Create it once on the broker host (the same recipe
+is in `radical-orbit-broker.py --help`):
+
+```sh
+mkdir -p ~/.radical/orbit
+python3 -c "import secrets; print(secrets.token_urlsafe(32))" \
+    > ~/.radical/orbit/broker.token
+chmod 600 ~/.radical/orbit/broker.token
+```
+
+The token itself is never printed — only its source/path is.  Same-host
 endpoints and clients pick that file up automatically; for a remote broker,
 copy the token (like the cert) and set:
 
@@ -100,7 +110,7 @@ cookie thereafter.
 For pure local development you can disable the gate (loud warning):
 
 ```sh
-./bin/radical-orbit-broker.py --no-auth   # or RADICAL_ORBIT_BROKER_NO_AUTH=1
+./bin/radical-orbit-broker.py --no-auth
 ```
 
 ### 2. Starting the Broker
@@ -241,10 +251,11 @@ The broker URL, TLS cert, and TLS key are resolved with this
 precedence:
 
 > **CLI flag > environment variable > file under `~/.radical/orbit/`**
+> (the URL has no file: CLI flag or environment variable only)
 
 | Item | Env var               | Default file                      |
 |------|-----------------------|-----------------------------------|
-| URL  | `RADICAL_ORBIT_BROKER_URL`  | `~/.radical/orbit/broker.url`      |
+| URL  | `RADICAL_ORBIT_BROKER_URL`  | none                               |
 | Cert | `RADICAL_ORBIT_BROKER_CERT` | `~/.radical/orbit/broker_cert.pem` |
 | Key  | `RADICAL_ORBIT_BROKER_KEY`  | `~/.radical/orbit/broker_key.pem`  |
 
@@ -254,10 +265,12 @@ Behaviour notes:
 - **URL** (consumer side only): the broker derives its own advertised
   URL from `(host, port)` — wildcard binds use the local FQDN
   (printing both FQDN and outbound-IPv4 forms on stdout); specific
-  binds advertise that literal address.  The broker writes
-  `broker.url` only when the file does not already exist, so a stale
-  file the operator placed for a different broker is never clobbered.
-  Endpoints / clients raise `ValueError` if no URL resolves.
+  binds advertise that literal address.  There is deliberately no
+  `broker.url` file: a URL is volatile, so endpoints and clients take it
+  from their CLI flag (`--url` for `radical-orbit-endpoint.py`) or
+  `$RADICAL_ORBIT_BROKER_URL`, and raise
+  `ValueError` if neither is set (`EndpointRuntime(embedded=True)` starts
+  its own broker, ignores the variable and refuses a `broker_url=`).
 - **Cert / key**: never auto-written; the operator places them.
   Required for `https://` / `wss://` URLs; ignored entirely for
   `http://` / `ws://`.
@@ -284,7 +297,7 @@ radical-orbit-broker.py [options]
 ```
 radical-orbit-endpoint.py [options]
   --name NAME         Endpoint name (shown in Explorer and /endpoint/list)
-  --url  URL          Broker URL                 (CLI > env > file)
+  --url  URL          Broker URL                 (CLI > env)
   --cert CERT         TLS cert path              (CLI > env > file)
   -p PLUGINS          Comma-separated plugins to load
   --tunnel MODE       Tunnel mode: none | forward | reverse

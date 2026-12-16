@@ -45,6 +45,7 @@ import asyncio
 import concurrent.futures
 import itertools
 import logging
+import math
 import os
 import signal
 import threading
@@ -52,7 +53,7 @@ import threading
 from contextlib   import asynccontextmanager
 from dataclasses  import dataclass
 from pathlib      import Path
-from typing       import Any, Callable, Dict, List, Optional, Tuple
+from typing       import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 import msgpack
@@ -69,12 +70,14 @@ from . import utils
 
 from .broker_plugin_host import BrokerPluginHost
 from .broker_events      import EventRouter
-from .errors             import error_body, error_dict
+from .errors             import EndpointUnknown, error_body, error_dict
 
 
 log = logging.getLogger("radical.orbit.broker")
 
-BROKER_NAME = 'broker'
+BROKER_NAME = protocol.BROKER_NAME
+
+_RETRY_AFTER = '1'      # Retry-After (seconds) on the broker's fast-fail 503s
 
 
 # ---------------------------------------------------------------------------
@@ -89,7 +92,9 @@ class BrokerTuning:
     timeouts (or mutate attributes) so no test has to sleep for real.
 
     * ``ping_interval`` / ``ping_timeout`` — uvicorn WS keepalive; a silent
-      socket is closed at ``ping_interval + ping_timeout``.
+      socket is closed at ``ping_interval + ping_timeout``.  ``ping_timeout``
+      ``None`` defers to ``$RADICAL_ORBIT_PING_TIMEOUT``, then 3 s (the same
+      variable sets the runtimes' deadline); ``0`` disables it.
     * ``grace`` — the ``suspect`` → ``lost`` window.
     * ``call_cap`` — a cap on **broker-originated** in-flight calls (the only
       calls the broker itself waits on); overflow raises at the caller.
@@ -100,10 +105,23 @@ class BrokerTuning:
     * ``reap_interval`` — how often the reaper sweeps for expired calls.
     * ``event_queue`` — per-subscriber delivery-queue depth.
     * ``frame_cap`` — uvicorn ``ws_max_size`` / the protocol frame cap.
+    * ``topology_coalesce`` — the topology broadcast's coalescing window (s):
+      one broadcast is pending or in flight at a time, the next starts no
+      earlier than this long after the previous one ended, and it carries
+      every change made meanwhile, so a burst of registrations or drops
+      sends one snapshot instead of one per change.  The first change after
+      a quiet window is broadcast at once.  A participant removed and
+      registered afresh under the same name before its removal went out is
+      first broadcast as gone, then as present, so consumers that infer a
+      loss from absence still see it.
+    * ``ws_compression`` — accept WS permessage-deflate when a client offers
+      it (uvicorn ``ws_per_message_deflate``); ``None`` defers to
+      ``$RADICAL_ORBIT_WS_COMPRESSION``, unset means accept.  Only ``off``
+      (or ``False``) disables it; accepting costs nothing unless offered.
     """
 
     ping_interval: float = 1.0
-    ping_timeout:  float = 3.0
+    ping_timeout:  Optional[float] = None
     grace:         float = 10.0
     call_cap:      int   = 1024
     forwarded_call_cap: int = 4096
@@ -111,6 +129,13 @@ class BrokerTuning:
     reap_interval: float = 5.0
     event_queue:   int   = 1024
     frame_cap:     int   = protocol.FRAME_CAP
+    topology_coalesce: float = 0.1
+    ws_compression: Optional[Union[bool, str]] = None
+
+
+def _suspect_detail(dst: str) -> str:
+    return (f"endpoint {dst!r} is disconnected (reconnect pending); the "
+            "request was not delivered, retry it")
 
 
 class _Call:
@@ -200,6 +225,20 @@ class BrokerCaller:
                       timeout=timeout),
             self._broker._loop)
 
+    def connected(self, name: str) -> bool:
+        """Whether *name* is a registered participant not marked ``lost``
+        (dict membership reads: safe from the plugin-host thread)."""
+        return name in self._broker.registry \
+               and self._broker._liveness.get(name) != 'lost'
+
+    def disconnect_threadsafe(self, name: str) -> 'concurrent.futures.Future':
+        """Schedule the operator ``disconnect`` of endpoint *name* (remove +
+        ``terminate`` control, as ``/endpoint/disconnect``) on the routing
+        loop.  For broker-hosted plugins; ``plugin_psij`` uses it to stop an
+        endpoint job it launched before cancelling the job."""
+        return asyncio.run_coroutine_threadsafe(
+            self._broker._disconnect(name), self._broker._loop)
+
 
 # ---------------------------------------------------------------------------
 # Broker
@@ -248,7 +287,7 @@ class Broker:
                 raise ValueError(
                     f'ingress auth token required (no --token, '
                     f'${utils.ENV_TOKEN} unset, no file at '
-                    f'{utils.TOKEN_FILE}).  Pass auth=False (--no-auth) '
+                    f'{utils.token_file()}).  Pass auth=False (--no-auth) '
                     f'for local dev, or create one:\n\n{utils.TOKEN_RECIPE}')
 
         # ── Advertised URL ───────────────────────────────────────────
@@ -260,14 +299,32 @@ class Broker:
         # ── Tunables (unpacked to attributes; tests may set them) ─────
         tuning = tuning or BrokerTuning()
         self._ping_interval = tuning.ping_interval
-        self._ping_timeout  = tuning.ping_timeout
+        self._ping_timeout  = utils.resolve_ping_timeout(tuning.ping_timeout)
         self._grace         = tuning.grace
         self._call_cap      = tuning.call_cap
         self._forwarded_call_cap = tuning.forwarded_call_cap
         self._call_timeout  = tuning.call_timeout
         self._reap_interval = tuning.reap_interval
         self._event_queue   = tuning.event_queue
+        coalesce = tuning.topology_coalesce
+        if isinstance(coalesce, bool) or not isinstance(coalesce, (int, float)) \
+                or not math.isfinite(coalesce) or coalesce < 0:
+            raise ValueError(f"topology_coalesce={tuning.topology_coalesce!r}:"
+                             f" expected a number of seconds >= 0")
+        self._topo_window   = tuning.topology_coalesce
+        # coalesced topology broadcasts: loop time of the last one, a change
+        # not broadcast yet, the task sending them (``None`` when idle)
+        self._topo_last: float = float('-inf')
+        self._topo_dirty = False
+        self._topo_task: Optional[asyncio.Task] = None
+        # names in the last broadcast, and names registered afresh since
+        # whose removal did not go out yet: the next round first broadcasts
+        # them as gone, so a loss is not coalesced away
+        self._topo_seen: set = set()
+        self._topo_reborn: set = set()
         self._frame_cap     = tuning.frame_cap
+        self._ws_compression = utils.resolve_ws_compression(
+            tuning.ws_compression, default='on') != 'off'
         self._plugins_spec: str = plugins or ''
         self._gateway_enabled   = gateway
 
@@ -388,14 +445,16 @@ class Broker:
                 pass
         return _remove
 
-    def topology_snapshot(self) -> Dict[str, Dict[str, Any]]:
+    def topology_snapshot(self, exclude=frozenset()) -> Dict[str, Dict[str, Any]]:
         """The current rich topology dict (gateway seam).
 
         ``{name: {role, plugins:{pname:{...}}, liveness}}`` including the
-        broker's own hosted-plugin participant.
+        broker's own hosted-plugin participant; reserved (``_``) plugin keys
+        are wire-only and left out.
         """
-        return {name: info.model_dump()
-                for name, info in self._participants_for_topology().items()}
+        return protocol.public_topology(
+            {name: info.model_dump()
+             for name, info in self._participants_for_topology(exclude).items()})
 
     async def get_ui_modules(self) -> Dict[str, str]:
         """Gateway seam: ``{plugin_name: js_content}`` for broker-hosted
@@ -448,6 +507,9 @@ class Broker:
         self._started = False
         if self._reap_task:
             self._reap_task.cancel()
+        if self._topo_task is not None:
+            self._topo_task.cancel()
+            self._topo_task = None
         for name in list(self.registry):
             self._events.pause_sender(name)
         for name, ws in list(self.registry.items()):
@@ -462,7 +524,7 @@ class Broker:
         """Ask the hosted plugins to stop their background work cleanly.
 
         Runs the host's plugin-shutdown path *on the host loop* (cancelling each
-        plugin's cleanup / reclaim-drain tasks and closing sessions) and waits a
+        plugin's cleanup task and closing sessions) and waits a
         bounded window, so a subsequent ``_stop_host_thread`` does not tear the
         loop down with plugin tasks still pending (the "Task was destroyed but
         it is pending" warnings)."""
@@ -570,7 +632,7 @@ class Broker:
                          '(--no-auth)')
         elif token_source == 'file':
             lines.append(f'[Broker] {"using":<10}{"token":<6}at '
-                         f'{Broker._tilde(utils.TOKEN_FILE)}')
+                         f'{Broker._tilde(utils.token_file())}')
         else:  # 'cli' / 'env' — configured, but not at the default file path
             src = '--token' if token_source == 'cli' else f'${utils.ENV_TOKEN}'
             lines.append(f'[Broker] {"using":<10}{"token":<6}from {src}')
@@ -587,19 +649,27 @@ class Broker:
         # Cert copy: when the cert sits at its default path it keeps its
         # basename; a custom path gets an explicit destination, because
         # connecting hosts resolve ~/.radical/orbit/broker_cert.pem.
-        if Path(cert_path) == utils.CERT_FILE:
+        if Path(cert_path) == utils.cert_file() \
+                and Path(cert_path).name == 'broker_cert.pem':
             cp_cert = (f'    {mkdir} && scp {host}:'
                        f'{Broker._scp_src(cert_path)} ~/.radical/orbit/')
-            cp_both = (f'    {mkdir} && scp {host}:'
-                       f'{Broker._scp_src(utils.DEFAULT_DIR)}'
-                       f'/{{broker_cert.pem,broker.token}} ~/.radical/orbit/')
+            conf = Path(cert_path).parent
+            if utils.token_file() == conf / 'broker.token':
+                cp_both = (f'    {mkdir} && scp {host}:'
+                           f'{Broker._scp_src(conf)}'
+                           f'/{{broker_cert.pem,broker.token}} '
+                           f'~/.radical/orbit/')
+            else:                   # an overridden file: copy each one
+                cp_both = (cp_cert + f' && scp {host}:'
+                           f'{Broker._scp_src(utils.token_file())}'
+                           f' ~/.radical/orbit/broker.token')
         else:
             cp_cert = (f'    {mkdir} && scp {host}:'
                        f'{Broker._scp_src(cert_path)} '
                        f'~/.radical/orbit/broker_cert.pem')
             cp_both = (cp_cert + f' && scp {host}:'
-                       f'{Broker._scp_src(utils.TOKEN_FILE)}'
-                       f' ~/.radical/orbit/')
+                       f'{Broker._scp_src(utils.token_file())}'
+                       f' ~/.radical/orbit/broker.token')
 
         if not auth_enabled:
             lines += ['', '  On Client and Endpoint:', export_url, cp_cert]
@@ -622,7 +692,7 @@ class Broker:
                     log_level="info",
                     # Transport enforces the frame cap on inbound frames.
                     ws_max_size=self._frame_cap,
-                    ws_per_message_deflate=True,
+                    ws_per_message_deflate=self._ws_compression,
                     # Server-wide WS keepalive disconnects a silent client at
                     # ping_interval + ping_timeout.
                     ws_ping_interval=self._ping_interval,
@@ -774,7 +844,7 @@ class Broker:
                 if old is not ws:
                     spawn(self._close_quiet(old), 'broker_close_old')
                 # Broadcast reaches the resumed endpoint too (full topology).
-                await self._broadcast_topology()
+                await self._request_topology()
                 return True, name
 
             log.warning("[Broker] name-in-use (no/invalid resume_key): %s", name)
@@ -791,10 +861,12 @@ class Broker:
             'plugins': self._plugins_list_to_dict(msg.plugins),
         }
         self._events.add_endpoint(name)
+        if name in self._topo_seen:
+            self._topo_reborn.add(name)     # no await between check and claim
 
         await self._send(ws, self._ack(True, key))
         # Broadcast reaches the newcomer too — its full-topology snapshot.
-        await self._broadcast_topology()
+        await self._request_topology()
         return True, name
 
     def _ack(self, ok: bool, resume_key: str,
@@ -842,11 +914,20 @@ class Broker:
                                                   f"endpoint {dst!r} unknown"))
             return
 
+        if self._liveness.get(dst) == 'suspect':
+            # The frame would go to the dropped socket and be lost: fail fast.
+            # Nothing was written, so a retry is safe even if not idempotent.
+            await self._send(self.registry.get(src_name),
+                             self._error_response(raw, 503, _suspect_detail(dst),
+                                                  headers={'retry-after': _RETRY_AFTER}))
+            return
+
         if len(self._calls) >= self._forwarded_call_cap:
             await self._send(self.registry.get(src_name),
                              self._error_response(raw, 503,
                                                   "broker forwarded-call table "
-                                                  "at cap"))
+                                                  "at cap",
+                                                  headers={'retry-after': _RETRY_AFTER}))
             return
 
         self._calls[corr_id] = _Call(src_name, dst, None,
@@ -885,13 +966,28 @@ class Broker:
         corr_id = req.corr_id
         target  = self.registry.get(dst)
         if target is None:
-            raise RuntimeError(f"endpoint {dst!r} unknown")
+            raise EndpointUnknown(f"endpoint {dst!r} unknown")
+
+        if self._liveness.get(dst) == 'suspect':
+            # as in _route_request: nothing written, retry is safe
+            return {'status':  503,
+                    'headers': {'content-type': 'application/json',
+                                'retry-after':  _RETRY_AFTER},
+                    'body':    error_body(503, _suspect_detail(dst))}
+
+        try:
+            data = protocol.pack_message(req, cap=self._frame_cap)
+        except protocol.FrameTooLarge as e:
+            # the gateway's answer to an oversized body, not a bare 500
+            return {'status':  413,
+                    'headers': {'content-type': 'application/json'},
+                    'body':    error_body(413, f"request body too large: {e}")}
 
         fut = self._loop.create_future()
         self._calls[corr_id] = _Call(BROKER_NAME, dst, fut,
                                      self._loop.time() + self._call_timeout)
         try:
-            await self._send(target, protocol.pack_message(req, cap=self._frame_cap))
+            await self._send(target, data)
             return await asyncio.wait_for(fut, timeout=timeout)
         except Exception:
             self._calls.pop(corr_id, None)
@@ -925,7 +1021,8 @@ class Broker:
             body=resp['body'], corr_id=raw.get('corr_id'))
         target = self.registry.get(src_name)
         if target is not None:
-            await self._send(target, protocol.pack_message(out, cap=self._frame_cap))
+            await self._send(target, protocol.pack_or_error(
+                out, cap=self._frame_cap))
 
     async def call_host(self, method: str, path: str, *,
                         headers: Optional[Dict[str, str]] = None,
@@ -983,7 +1080,7 @@ class Broker:
                 'src':     BROKER_NAME,
                 'plugin':  data.get('plugin'),
                 'topic':   data.get('topic'),
-                'session': None,
+                'session': data.get('session'),
                 'data':    data.get('data') or {},
             }
             self._loop.call_soon_threadsafe(
@@ -993,7 +1090,7 @@ class Broker:
 
     def _spawn_topology_broadcast(self) -> None:
         """Schedule a full topology rebroadcast on the routing loop."""
-        spawn(self._broadcast_topology(), 'broker_host_topology')
+        spawn(self._request_topology(), 'broker_host_topology')
 
     # ── control ───────────────────────────────────────────────────────
 
@@ -1027,7 +1124,7 @@ class Broker:
         if ws is None:
             return
         self._remove_participant(target)
-        await self._broadcast_topology()
+        await self._request_topology()
         try:
             await self._send(ws, protocol.pack_message(
                 protocol.Control(src=BROKER_NAME, dst=target, op='terminate'),
@@ -1049,14 +1146,14 @@ class Broker:
         if clean:
             # A clean close skips suspect — immediate removal + broadcast.
             self._remove_participant(name)
-            await self._broadcast_topology()
+            await self._request_topology()
             return
 
         self._prof.prof('broker_suspect', uid=name)
         self._liveness[name] = 'suspect'
         # Pause event delivery on the dead socket; buffered events survive.
         self._events.pause_sender(name)
-        await self._broadcast_topology()
+        await self._request_topology()
         self._arm_grace(name, ws)
 
     def _arm_grace(self, name: str, ws) -> None:
@@ -1081,7 +1178,7 @@ class Broker:
         self._prof.prof('broker_lost', uid=name)
         self._remove_participant(name)
         await self._fail_inflight_for(name)
-        await self._broadcast_topology()
+        await self._request_topology()
 
     async def _fail_inflight_for(self, name: str) -> None:
         """Fast-fail every in-flight call touching *name*.
@@ -1147,41 +1244,88 @@ class Broker:
 
     # ── topology ──────────────────────────────────────────────────────
 
-    def _participants_for_topology(self) -> Dict[str, protocol.ParticipantInfo]:
+    def _participants_for_topology(self, exclude=frozenset()
+                                   ) -> Dict[str, protocol.ParticipantInfo]:
         parts: Dict[str, protocol.ParticipantInfo] = {}
         for name, info in self._participants.items():
+            if name in exclude:
+                continue
             parts[name] = protocol.ParticipantInfo(
                 role=info.get('role', 'endpoint'),
                 plugins=info.get('plugins', {}),
                 liveness=self._liveness.get(name, 'present'))
-        # The broker is itself a participant (its hosted-plugin host).
+        # The broker is itself a participant (its hosted-plugin host).  Its
+        # entry also carries the broker's own capabilities, under a reserved
+        # key (present with or without hosted plugins): it routes session
+        # subscription patterns.
         broker_plugins: Dict[str, Dict[str, Any]] = {}
         if self._plugin_host is not None:
-            broker_plugins = \
-                self._plugin_host.get_topology_info().get('plugins', {})
+            broker_plugins = dict(
+                self._plugin_host.get_topology_info().get('plugins', {}))
+        broker_plugins[protocol.BROKER_CAPS] = protocol.broker_caps_entry()
         parts[BROKER_NAME] = protocol.ParticipantInfo(
             role='broker', plugins=broker_plugins, liveness='present')
         return parts
 
-    def _build_topology_msg(self) -> bytes:
+    def _build_topology_msg(self, exclude=frozenset()) -> bytes:
         topo = protocol.Topology(src=BROKER_NAME,
-                                 participants=self._participants_for_topology())
+                                 participants=self._participants_for_topology(
+                                     exclude))
         return protocol.pack_message(topo, cap=self._frame_cap)
 
-    async def _broadcast_topology(self) -> None:
-        packed = self._build_topology_msg()
+    async def _request_topology(self) -> None:
+        """Broadcast the topology after a change, coalesced.
+
+        At most one broadcast is pending or in flight at a time; the next
+        starts ``topology_coalesce`` after the previous one ended and
+        carries every change made meanwhile (its snapshot is built when it
+        is sent).  The first change after a quiet window goes out at once.
+        Each broadcast costs one frame per participant, and in-process
+        participants decode it on the broker's GIL, so one per change would
+        make a burst of N registrations cost O(N^2) and could stall the loop
+        past the keepalive deadline."""
+        if not self._started:
+            return
+        self._topo_dirty = True
+        if self._topo_task is None:
+            self._topo_task = spawn(self._topology_sender(), 'broker_topology')
+            # after a quiet window, let the broadcast start before the
+            # caller goes on (inside the window the sender just waits)
+            await asyncio.sleep(0)
+
+    async def _topology_sender(self) -> None:
+        loop = asyncio.get_running_loop()
+        try:
+            while self._topo_dirty:
+                wait = self._topo_last + self._topo_window - loop.time()
+                if wait > 0:
+                    await asyncio.sleep(wait)
+                self._topo_dirty = False    # changes from here on: next round
+                if self._topo_reborn:
+                    reborn = frozenset(self._topo_reborn)
+                    self._topo_reborn.clear()
+                    await self._broadcast_topology(exclude=reborn)
+                await self._broadcast_topology()
+                self._topo_last = loop.time()
+        finally:
+            if self._topo_task is asyncio.current_task():
+                self._topo_task = None
+
+    async def _broadcast_topology(self, exclude=frozenset()) -> None:
+        self._topo_seen = set(self._participants) - exclude
+        packed = self._build_topology_msg(exclude)
         for name, ws in list(self.registry.items()):
             await self._send(ws, packed)
         # Deliver the rich topology to the hosted-plugin host (task_dispatcher
-        # consumes it for pilot-child liveness + owner-session reclaim-drain).
-        self._deliver_topology_to_host()
+        # consumes it for pilot-child liveness).
+        self._deliver_topology_to_host(exclude)
         # Notify in-process topology listeners (the gateway's SSE fan-out).
         for cb in list(self._topology_listeners):
             try:    cb()
             except Exception as e:
                 log.error("[Broker] topology listener failed: %r", e, exc_info=e)
 
-    def _deliver_topology_to_host(self) -> None:
+    def _deliver_topology_to_host(self, exclude=frozenset()) -> None:
         """Hand the rich topology to hosted plugins on the host loop.
 
         Synthesizes a ``liveness='lost'`` entry for a participant that was
@@ -1192,7 +1336,12 @@ class Broker:
         never ``present`` in this broker's view)."""
         if self._plugin_host is None or self._host_loop is None:
             return
-        curr = self.topology_snapshot()
+        if not self._started:
+            # shutdown: the sockets it closes are not participants leaving,
+            # and a synthesized ``lost`` would make hosted plugins tear down
+            # state (pilots, resources) the restarted broker still needs
+            return
+        curr = self.topology_snapshot(exclude)
         participants = dict(curr)
         for name, info in self._host_topology_prev.items():
             if name in curr:
@@ -1236,10 +1385,11 @@ class Broker:
         except Exception:
             pass
 
-    def _error_response(self, req_raw: dict, status: int, detail: str) -> bytes:
+    def _error_response(self, req_raw: dict, status: int, detail: str,
+                        headers: Optional[Dict[str, str]] = None) -> bytes:
         out = protocol.Response(
             src=BROKER_NAME, dst=req_raw.get('src'), status=status,
-            headers={'content-type': 'application/json'},
+            headers={'content-type': 'application/json', **(headers or {})},
             body=error_body(status, detail),
             corr_id=req_raw.get('corr_id'))
         return protocol.pack_message(out, cap=self._frame_cap)
@@ -1270,9 +1420,15 @@ class Broker:
                               ) -> Dict[str, Dict[str, Any]]:
         """Normalise ``register.plugins`` (a list of per-plugin dicts) into the
         topology's name-keyed rich dict.  Each entry names itself via ``name``
-        or ``type``; anonymous entries fall back to positional keys."""
+        or ``type``; anonymous entries fall back to positional keys.  A
+        reserved name (``protocol.is_reserved``) is no plugin: it is dropped,
+        with a warning."""
         out: Dict[str, Dict[str, Any]] = {}
         for i, p in enumerate(plugins or []):
             key = p.get('name') or p.get('type') or 'plugin.%d' % i
+            if protocol.is_reserved(key):
+                log.warning("[Broker] dropped registered plugin %r: names "
+                            "starting with '_' are reserved", key)
+                continue
             out[key] = p
         return out

@@ -418,40 +418,52 @@ def test_validate_path_relative_raises():
         session._validate_path("relative/path/file.txt")
 
 
-def test_validate_path_outside_allowed_raises(tmp_path):
+def test_validate_path_outside_allowed_raises(tmp_path, monkeypatch):
     """Path not under $HOME or /tmp must be rejected."""
-    import tempfile, os
+    # The allow-list is snapshotted per session (a session also picks up
+    # $RADICAL_ORBIT_SCRATCH_BASE), so patch the class default BEFORE
+    # constructing the session under test.
+    monkeypatch.setattr(StagingSession, "_ALLOWED_BASES", ["/nonexistent/base"])
     session = StagingSession("sid-val-2")
-    # Create a temporary dir that is NOT under HOME or /tmp
-    # We'll manipulate _ALLOWED_BASES directly to test the logic
-    original = StagingSession._ALLOWED_BASES[:]
-    StagingSession._ALLOWED_BASES = ["/nonexistent/base"]
-    try:
-        with pytest.raises(ValueError, match="escapes"):
-            session._validate_path(str(tmp_path / "file.txt"))
-    finally:
-        StagingSession._ALLOWED_BASES = original
+    with pytest.raises(ValueError, match="escapes"):
+        session._validate_path(str(tmp_path / "file.txt"))
 
 
-def test_validate_path_valid_tmp(tmp_path):
+def test_scratch_base_env_extends_the_allow_list(tmp_path, monkeypatch):
+    """A task-dispatcher pilot is started with
+    RADICAL_ORBIT_SCRATCH_BASE set to its pool member's scratch_base --
+    a site path like /pscratch/... on a real machine.  Without this the
+    dispatcher's own input placement to a non-shared member would be
+    refused by this plugin."""
+    scratch = tmp_path / "site_scratch"
+    scratch.mkdir()
+    monkeypatch.setattr(
+        StagingSession, "_ALLOWED_BASES", ["/nonexistent/base"])
+
+    denied = StagingSession("sid-noenv")
+    with pytest.raises(ValueError, match="escapes"):
+        denied._validate_path(str(scratch / "t.1" / "in.txt"))
+
+    monkeypatch.setenv("RADICAL_ORBIT_SCRATCH_BASE", str(scratch))
+    allowed = StagingSession("sid-env")
+    resolved = allowed._validate_path(str(scratch / "t.1" / "in.txt"))
+    assert resolved == os.path.realpath(str(scratch / "t.1" / "in.txt"))
+    # ...and it does not open up anything else
+    with pytest.raises(ValueError, match="escapes"):
+        allowed._validate_path(str(tmp_path / "elsewhere" / "in.txt"))
+
+
+def test_validate_path_valid_tmp(tmp_path, monkeypatch):
     """Path within /tmp must be accepted."""
-    import tempfile
-    session = StagingSession("sid-val-3")
-    # tmp_path is under /tmp on most systems; if not, patch _ALLOWED_BASES
+    # tmp_path is under /tmp on most systems; if not, allow its parent
     real_tmp = os.path.realpath('/tmp')
     real_path = os.path.realpath(str(tmp_path))
     if not real_path.startswith(real_tmp + os.sep) and real_path != real_tmp:
-        # Patch to allow this path
-        original = StagingSession._ALLOWED_BASES[:]
-        StagingSession._ALLOWED_BASES = [os.path.dirname(real_path)]
-        try:
-            result = session._validate_path(str(tmp_path / "file.txt"))
-            assert os.path.isabs(result)
-        finally:
-            StagingSession._ALLOWED_BASES = original
-    else:
-        result = session._validate_path(str(tmp_path / "file.txt"))
-        assert os.path.isabs(result)
+        monkeypatch.setattr(StagingSession, "_ALLOWED_BASES",
+                            [os.path.dirname(real_path)])
+    session = StagingSession("sid-val-3")
+    result = session._validate_path(str(tmp_path / "file.txt"))
+    assert os.path.isabs(result)
 
 
 def test_check_target_not_exists_raises(tmp_path):
@@ -492,3 +504,29 @@ def test_staging_client_put_local_not_found(tmp_path):
     client._sid = "fake-sid"
     with pytest.raises(FileNotFoundError):
         client.put(str(tmp_path / "nonexistent.txt"), str(tmp_path / "dst.txt"))
+
+
+@pytest.mark.asyncio
+async def test_put_endpoint_accepts_an_empty_file(tmp_path):
+    """An empty put is legitimate: the task dispatcher creates a task's cwd
+    on a non-shared member by putting a marker file.  Only an *absent*
+    content field is an error."""
+    app = FastAPI()
+    plugin = PluginStaging(app)
+    client = TestClient(app)
+
+    resp = client.post(f"{plugin.namespace}/register_session")
+    sid = resp.json()['sid']
+
+    target = tmp_path / "cwd" / ".orbit-cwd"
+    resp = client.post(f"{plugin.namespace}/put/{sid}", json={
+        "filename": str(target), "content": ""
+    })
+    assert resp.status_code == 200, resp.text
+    assert target.exists() and target.stat().st_size == 0
+
+    resp = client.post(f"{plugin.namespace}/put/{sid}", json={
+        "filename": str(tmp_path / "x")
+    })
+    assert resp.status_code == 400
+    assert "content" in resp.json()['detail']

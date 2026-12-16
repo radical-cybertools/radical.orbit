@@ -32,6 +32,7 @@ export function template() {
       <div class="form-group"><label>Backend</label>
         <select class="rh-backends">
           <option value="concurrent">concurrent</option>
+          <option value="dragon_native">dragon_native</option>
           <option value="dragon_v3">dragon_v3</option>
         </select>
       </div>
@@ -245,8 +246,8 @@ async function openTaskDetail(api, uid) {
   try {
     task = await api.fetch(`task/${sid}/${uid}`);
   } catch (e) {
-    if (e.message && e.message.includes('404')) {
-      api.flash('Task details unavailable — the endpoint session may have been reset.', false);
+    if (e.message && (e.message.includes('404') || e.message.includes('410'))) {
+      api.flash('Task details unavailable — the endpoint session may have been reset or expired.', false);
     } else {
       api.flash('Error loading task details: ' + e.message, false);
     }

@@ -28,13 +28,12 @@ handed to the transport loop's :class:`asyncio.Queue` the same way.  Strict
 request backpressure is the 503 fast-fail at the concurrency cap.
 
 **Naming / session recovery.**  A zero-plugin consumer with no name given is
-auto-named ``consumer.<uuid8>`` — fine for fire-and-forget consumers.  Session
-reattach needs a *stable, client-supplied* name: reattach is owner-checked, so
-an auto-named restart cannot recover its sessions by design.  A ``name-in-use``
+auto-named ``consumer.<uuid8>`` — fine for fire-and-forget consumers.  Sessions
+do not depend on the name: any participant holding a sid can reattach to it
+(``register_session(sid=...)``) until it idle-expires.  A ``name-in-use``
 register is retried with capped exponential backoff until the stale
 registration passes ``lost`` — a crashed predecessor holds no resume key, and
-under the fast keepalive the name frees in seconds — so "restart with the same
-name → sessions come back" is automatic from the application's view.
+under the fast keepalive the name frees in seconds.
 """
 
 # pylint: disable=protected-access
@@ -50,11 +49,19 @@ import threading
 import time
 import uuid
 
+from collections import Counter
 from typing      import Any, Callable, Dict, List, Optional
 from urllib.parse import parse_qsl, urlparse, urlunparse
 
 import websockets
 from websockets import exceptions as ws_exc
+try:                                    # websockets >= 15 dials via env proxies
+    from websockets.proxy import get_proxy as _ws_get_proxy
+    from websockets.uri   import parse_uri as _ws_parse_uri
+except ImportError:                     # older: no proxy support, direct dial
+    _ws_get_proxy = None
+from websockets.extensions.permessage_deflate import \
+    ClientPerMessageDeflateFactory
 
 from fastapi             import FastAPI, HTTPException
 
@@ -72,6 +79,8 @@ from .runtime_support   import CallbackDispatcher
 from .ui_schema         import ui_config_to_dict
 
 
+_ANY = object()               # unregister_callback: any session
+
 log = logging.getLogger("radical.orbit.runtime")
 
 # ── Runtime tunables (defaults) ────────────────────────────────────────────
@@ -85,17 +94,20 @@ _CALLBACK_QUEUE = 1024    # bounded depth of the user-callback dispatcher
 _CALL_TIMEOUT   = 600.0   # default consumer-call timeout (seconds)
 _RETRY_AFTER    = 1.0     # Retry-After on a 503 (seconds)
 _PING_INTERVAL  = 1.0     # websockets client keepalive cadence
-_PING_TIMEOUT   = 3.0     # websockets client keepalive answer deadline
 _BACKOFF_START  = 0.5     # (re)connect backoff floor (seconds)
 _BACKOFF_MAX    = 10.0    # (re)connect backoff ceiling (seconds)
 _BACKOFF_FACTOR = 1.5     # (re)connect backoff growth factor
+_PLUGIN_SHUTDOWN = 15.0   # bound per served plugin's on_host_stop()
 
 # Legacy per-instance tunables still accepted as keyword arguments (they feed
 # private attributes) so existing harnesses keep constructing runtimes without
 # change; they are deliberately absent from the visible signature.
 _TUNING_KEYS = {'request_concurrency', 'accept_queue', 'callback_queue',
                 'call_timeout', 'retry_after', 'frame_cap',
-                'backoff_start', 'backoff_max', 'backoff_factor'}
+                'backoff_start', 'backoff_max', 'backoff_factor',
+                'ws_compression', 'ws_compression_rtt_ms'}
+
+_WS_PROBE_TIMEOUT = 2.0   # ``auto`` deflate: TCP connect probe deadline (s)
 
 
 # ---------------------------------------------------------------------------
@@ -126,12 +138,24 @@ class EndpointRuntime(PluginHostBase):
                      plugins) or ``'endpoint'``.
         tunnel:      ``'none'`` / ``'forward'`` / ``'reverse'`` (boolean is not
                      accepted).
-        ping_interval/ping_timeout: ``websockets`` client keepalive cadence.
+        ping_interval: ``websockets`` client keepalive ping cadence (s).
+        ping_timeout: ``websockets`` client keepalive pong deadline (s);
+                      ``None`` defers to ``$RADICAL_ORBIT_PING_TIMEOUT``, then
+                      ``utils.PING_TIMEOUT`` (3 s); ``0`` disables it.
 
     The numeric backpressure/backoff/frame-cap tunables are module-level
     constants (``_REQUEST_CAP``, ``_BACKOFF_*`` …), not per-instance knobs; they
     are still accepted as keyword arguments for existing test harnesses but are
     intentionally absent from the visible signature.
+
+    ``ws_compression`` (keyword: ``'on'`` / ``'off'`` / ``'auto'``, or a
+    bool) decides whether this runtime offers WS permessage-deflate (zlib
+    level 1); unset defers to ``$RADICAL_ORBIT_WS_COMPRESSION``, then
+    ``'auto'``.  ``auto`` times a plain TCP connect to the broker before each
+    (re)connect and offers deflate iff it took at least
+    ``ws_compression_rtt_ms`` (``$RADICAL_ORBIT_WS_COMPRESSION_RTT_MS``,
+    default 10 ms).  Negotiated per connection: frames compress only if the
+    broker accepts it too.
     """
 
     def __init__(self,
@@ -147,7 +171,7 @@ class EndpointRuntime(PluginHostBase):
                  embedded:    bool           = False,
                  app:         Optional[FastAPI] = None,
                  ping_interval:       float = _PING_INTERVAL,
-                 ping_timeout:        float = _PING_TIMEOUT,
+                 ping_timeout:        Optional[float] = None,
                  **tuning):
 
         if tunnel not in ('none', 'forward', 'reverse'):
@@ -226,8 +250,13 @@ class EndpointRuntime(PluginHostBase):
         self._call_timeout   = tuning.get('call_timeout',   _CALL_TIMEOUT)
         self._retry_after    = tuning.get('retry_after',    _RETRY_AFTER)
         self._ping_interval  = ping_interval
-        self._ping_timeout   = ping_timeout
+        self._ping_timeout   = utils.resolve_ping_timeout(ping_timeout)
         self._frame_cap      = tuning.get('frame_cap',      protocol.FRAME_CAP)
+        # permessage-deflate: tuning > $RADICAL_ORBIT_WS_COMPRESSION > auto.
+        self._ws_compression = utils.resolve_ws_compression(
+            tuning.get('ws_compression'))
+        self._ws_compression_rtt_ms = utils.resolve_ws_compression_rtt_ms(
+            tuning.get('ws_compression_rtt_ms'))
         self._backoff_start  = tuning.get('backoff_start',  _BACKOFF_START)
         self._backoff_max    = tuning.get('backoff_max',    _BACKOFF_MAX)
         self._backoff_factor = tuning.get('backoff_factor', _BACKOFF_FACTOR)
@@ -251,15 +280,18 @@ class EndpointRuntime(PluginHostBase):
 
         # ── State ──────────────────────────────────────────────────────
         self._ws = None
-        self._stopping = False
-        self._fatal    = False
+        self._stopping   = False
+        self._terminated = False
+        self._fatal      = False
         # Human-readable, actionable reason for a fatal transport failure —
         # surfaced via the ``fatal_reason`` property and raised from
         # ``start(wait=True)`` so callers never sit on a dead runtime.
         self._fatal_reason: Optional[str] = None
         self._registered = threading.Event()
-        # Set once the first topology frame lands (the broker sends it right
-        # after register_ack) so start(wait=True) can also wait for it.
+        # Set once the first topology frame lands (the broker sends it after
+        # register_ack, coalesced with other changes: within one
+        # ``topology_coalesce`` window plus any broadcast in flight) so
+        # start(wait=True) can also wait for it.
         self._topology_ready = threading.Event()
         self._transport_future = None
 
@@ -270,10 +302,31 @@ class EndpointRuntime(PluginHostBase):
         # consumer pending table (touched on the work loop)
         self._pending: Dict[str, asyncio.Future] = {}
 
-        # callback registry (guarded — mutated by user threads, read on work)
+        # callback registry (guarded — mutated by user threads, read on work):
+        # (endpoint, plugin, topic) -> [(callback, with_meta, session)]
         self._cb_lock = threading.Lock()
-        self._callbacks: Dict[Any, List[Callable]] = {}
+        self._callbacks: Dict[Any, List[tuple]] = {}
         self._topology_callbacks: List[Callable] = []
+        # Session routing, from topology (guarded by ``_cb_lock``):
+        # ``_broker_routes`` whether the broker advertises ``session_events``
+        # (its ``_broker`` caps entry), so that a session callback on a
+        # concrete (endpoint, plugin) subscribes with a session pattern.
+        # Reset by every resync until the new connection's topology.
+        # ``_wire_count`` counts
+        # registrations per wire pattern ``(endpoint, plugin, topic,
+        # session-or-None)``: ``subscribe`` on its first, ``unsubscribe`` on
+        # its last.  ``_conn_gen`` numbers connections (bumped by each
+        # resync), so a topology frame of an earlier one cannot re-scope.
+        self._broker_routes:  bool = False
+        self._wire_count:  Counter = Counter()
+        self._conn_gen:        int = 0
+        # Plain patterns held without a callback (``hold_subscription``),
+        # counted in ``_wire_count`` and kept across a resync.  While the
+        # transport is down (``_subs_live`` False) no subscribe/unsubscribe
+        # is queued: only the counts change, and the resync on reconnect
+        # sends the whole set.
+        self._held:        Counter = Counter()
+        self._subs_live:      bool = False
 
         # rich topology snapshot (name -> {role, plugins, liveness})
         self._topology: Dict[str, Dict[str, Any]] = {}
@@ -310,6 +363,13 @@ class EndpointRuntime(PluginHostBase):
         TLS pin mismatch, tunnel failure, protocol error).  The runtime will
         not retry; check :attr:`fatal_reason` for the actionable cause."""
         return self._fatal
+
+    @property
+    def terminated(self) -> bool:
+        """True once the broker sent ``shutdown`` / ``terminate``: the
+        runtime closed its connection and does not reconnect, so a process
+        that only serves this runtime should :meth:`stop` and exit."""
+        return self._terminated
 
     @property
     def fatal_reason(self) -> Optional[str]:
@@ -442,16 +502,21 @@ class EndpointRuntime(PluginHostBase):
         if self._transport_future is not None:
             self._transport_future.cancel()
             self._transport_future = None
-        # Cancel served-plugin background tasks on the work loop before it
-        # stops, so no task is destroyed while pending.
+        # Let served plugins release external resources and cancel their
+        # background tasks on the work loop before it stops, so no task is
+        # destroyed while pending.
         if self._work_loop is not None and self._work_loop.is_running() \
                 and self._plugins:
             coro = self._work_teardown()
             try:
-                asyncio.run_coroutine_threadsafe(
-                    coro, self._work_loop).result(timeout=3.0)
+                fut = asyncio.run_coroutine_threadsafe(coro, self._work_loop)
             except Exception:
-                coro.close()
+                coro.close()            # never scheduled
+            else:
+                try:
+                    fut.result(timeout=_PLUGIN_SHUTDOWN + 3.0)
+                except Exception:
+                    fut.cancel()        # running on the work loop
         for loop, thread in ((self._transport_loop, self._transport_thread),
                              (self._work_loop, self._work_thread)):
             if loop is not None and loop.is_running():
@@ -478,8 +543,28 @@ class EndpointRuntime(PluginHostBase):
                 pass
 
     async def _work_teardown(self) -> None:
+        plugins = list(self._plugins.values())
+
+        # let plugins release external resources (Plugin.on_host_stop; not
+        # shutdown(), which would end client sessions), each bounded on its
+        # own so a slow plugin does not cut the others short
+        async def _release(plugin) -> None:
+            try:
+                await asyncio.wait_for(plugin.on_host_stop(),
+                                       timeout=_PLUGIN_SHUTDOWN)
+            except asyncio.TimeoutError:
+                log.warning("[Runtime] %s.on_host_stop exceeded %.0fs",
+                            plugin.instance_name, _PLUGIN_SHUTDOWN)
+            except Exception as e:
+                log.warning("[Runtime] %s.on_host_stop failed: %s",
+                            plugin.instance_name, e)
+
+        # served objects need not subclass Plugin: no hook, nothing to call
+        await asyncio.gather(*[_release(p) for p in plugins
+                               if hasattr(p, 'on_host_stop')])
+
         tasks = []
-        for plugin in list(self._plugins.values()):
+        for plugin in plugins:
             task = getattr(plugin, '_cleanup_task', None)
             if task is not None and not task.done():
                 task.cancel()
@@ -522,6 +607,69 @@ class EndpointRuntime(PluginHostBase):
 
     # ── transport loop: connect / register / recv / send ───────────────
 
+    def _ws_connect_kwargs(self, ssl_ctx, deflate: bool) -> dict:
+        """Keyword arguments for ``websockets.connect`` (minus the URL).
+
+        With *deflate*, offer permessage-deflate at zlib level 1 (fast); the
+        broker compresses its direction with its own settings.
+        """
+        extensions = None
+        if deflate:
+            extensions = [ClientPerMessageDeflateFactory(
+                compress_settings={'level': 1})]
+        return dict(ssl=ssl_ctx,
+                    ping_interval=self._ping_interval,
+                    ping_timeout=self._ping_timeout,
+                    close_timeout=2,
+                    max_size=self._frame_cap,
+                    compression=None,
+                    extensions=extensions)
+
+    async def _probe_connect_ms(self, host: str, port: int
+                                ) -> Optional[float]:
+        """Time a plain TCP connect to *host*:*port* (ms); ``None`` on error."""
+        t0 = time.monotonic()
+        try:
+            _, writer = await asyncio.wait_for(
+                asyncio.open_connection(host, port), _WS_PROBE_TIMEOUT)
+        except (OSError, asyncio.TimeoutError):
+            return None
+        ms = (time.monotonic() - t0) * 1000.0
+        writer.close()
+        return ms
+
+    @staticmethod
+    def _ws_proxy(ws_url: str) -> Optional[str]:
+        """The proxy websockets will dial *ws_url* through, if any."""
+        if _ws_get_proxy is None:
+            return None
+        try:
+            return _ws_get_proxy(_ws_parse_uri(ws_url))
+        except Exception:
+            return None
+
+    async def _offer_deflate(self, ws_url: str) -> bool:
+        """Decide, per (re)connect, whether to offer permessage-deflate."""
+        if self._ws_compression != 'auto':
+            return self._ws_compression == 'on'
+        proxy = self._ws_proxy(ws_url)
+        if proxy:
+            # websockets dials through the proxy, so a direct probe would time
+            # the wrong path (or stall on a firewalled route): treat as remote.
+            log.info("[Runtime] ws_compression=auto: via proxy %s -> "
+                     "deflate on", proxy)
+            return True
+        u    = urlparse(ws_url)
+        port = u.port or (443 if u.scheme == 'wss' else 80)
+        ms   = await self._probe_connect_ms(u.hostname, port)
+        # A failed probe means off; the real connect reports the error.
+        deflate = ms is not None and ms >= self._ws_compression_rtt_ms
+        log.info("[Runtime] ws_compression=auto: connect %s ms (threshold "
+                 "%.1f ms) -> deflate %s",
+                 'n/a' if ms is None else '%.1f' % ms,
+                 self._ws_compression_rtt_ms, 'on' if deflate else 'off')
+        return deflate
+
     async def _transport_main(self) -> None:
         # One-time tunnel setup before the connect/reconnect loop.
         try:
@@ -538,13 +686,10 @@ class EndpointRuntime(PluginHostBase):
             try:
                 ws_url  = self._ws_url()
                 ssl_ctx = self._ssl_context(ws_url)
+                deflate = await self._offer_deflate(ws_url)
                 async with websockets.connect(
-                        ws_url, ssl=ssl_ctx,
-                        ping_interval=self._ping_interval,
-                        ping_timeout=self._ping_timeout,
-                        close_timeout=2,
-                        max_size=self._frame_cap,
-                        compression='deflate') as ws:
+                        ws_url, **self._ws_connect_kwargs(ssl_ctx, deflate)
+                ) as ws:
 
                     ok = await self._do_register(ws)
                     if not ok:
@@ -605,6 +750,7 @@ class EndpointRuntime(PluginHostBase):
                 await asyncio.sleep(min(backoff, self._backoff_max))
             finally:
                 self._ws = None
+                self._subs_down()
 
     def _ws_url(self) -> str:
         url = self._broker_url
@@ -669,7 +815,7 @@ class EndpointRuntime(PluginHostBase):
                 src = {
                     'cli':  'passed explicitly (--token / token=)',
                     'env':  'from $RADICAL_ORBIT_BROKER_TOKEN',
-                    'file': f'from {utils.TOKEN_FILE}',
+                    'file': f'from {utils.token_file()}',
                 }.get(self._token_source, 'not configured at all')
                 self._set_fatal(
                     f"registration rejected by broker at {self._broker_url}: "
@@ -701,17 +847,22 @@ class EndpointRuntime(PluginHostBase):
                 'enabled':   True,
                 'ui_config': ui_config_to_dict(
                     getattr(plugin, 'ui_config', None)),
+                # tells the gateway this endpoint can serve the plugin's
+                # Explorer JS (GET <namespace>/ui_module)
+                'ui_module': bool(getattr(plugin, 'ui_module', None)),
             })
         return out
 
     async def _serve_ws(self, ws) -> None:
         sender = asyncio.ensure_future(self._sender(ws))
+        gen    = self._conn_gen         # set by this connection's resync
         try:
             while not self._stopping:
                 data = await ws.recv()
                 # Hand the raw frame to the work loop without blocking the
                 # transport thread (so keepalive is never starved).
-                self._work_loop.call_soon_threadsafe(self._on_frame, data)
+                self._work_loop.call_soon_threadsafe(self._on_frame, data,
+                                                     gen)
         finally:
             sender.cancel()
             try:    await sender
@@ -735,15 +886,23 @@ class EndpointRuntime(PluginHostBase):
         except protocol.ProtocolError as e:
             log.error("[Runtime] failed to pack %s: %s", msg.kind, e)
             return
+        self._enqueue(data, msg.kind)
+
+    def _enqueue(self, data: bytes, kind: str) -> bool:
+        """Hand a packed frame to the transport loop; False if not up."""
         loop = self._transport_loop
-        if loop is None or self._outbox is None:
-            log.warning("[Runtime] dropping %s: transport not up yet", msg.kind)
-            return
-        loop.call_soon_threadsafe(self._outbox.put_nowait, data)
+        try:
+            if loop is None or self._outbox is None or loop.is_closed():
+                raise RuntimeError('transport loop not running')
+            loop.call_soon_threadsafe(self._outbox.put_nowait, data)
+        except RuntimeError:                # absent, or closed meanwhile
+            log.warning("[Runtime] dropping %s: transport not up yet", kind)
+            return False
+        return True
 
     # ── inbound dispatch (work loop) ───────────────────────────────────
 
-    def _on_frame(self, data: bytes) -> None:
+    def _on_frame(self, data: bytes, gen: Optional[int] = None) -> None:
         try:
             msg = protocol.parse_message(data, cap=self._frame_cap)
         except protocol.ProtocolError as e:
@@ -753,7 +912,7 @@ class EndpointRuntime(PluginHostBase):
         if   kind == 'request':   self._admit_request(msg)
         elif kind == 'response':  self._resolve_response(msg)
         elif kind == 'event':     self._on_event(msg)
-        elif kind == 'topology':  self._on_topology(msg)
+        elif kind == 'topology':  self._on_topology(msg, gen)
         elif kind == 'control':   self._on_control(msg)
         elif kind == 'register_ack':
             pass                                   # handled on transport loop
@@ -778,8 +937,11 @@ class EndpointRuntime(PluginHostBase):
         try:
             status, headers, body = await asyncio.wait_for(
                 self._dispatch_served(req), timeout=self._call_timeout)
-            self._emit(protocol.make_response(
-                req, status, headers=headers, body=body))
+            # an oversized response becomes a 500 for the same corr_id
+            self._enqueue(protocol.pack_or_error(
+                protocol.make_response(req, status, headers=headers,
+                                       body=body),
+                cap=self._frame_cap), 'response')
         except asyncio.TimeoutError:
             # A stuck handler must not pin its admission slot forever (the
             # finally below releases it); fast-fail with a 504.
@@ -826,8 +988,12 @@ class EndpointRuntime(PluginHostBase):
         try:
             result = await handler(shim)
         except HTTPException as e:
-            return (e.status_code, {'content-type': 'application/json'},
-                    error_body(e.status_code, e.detail))
+            # keep the handler's headers (e.g. Retry-After on a 429 / 503),
+            # but the body is our JSON error: drop any content-type of theirs
+            hdrs = {k: v for k, v in (e.headers or {}).items()
+                    if k.lower() != 'content-type'}
+            hdrs['content-type'] = 'application/json'
+            return (e.status_code, hdrs, error_body(e.status_code, e.detail))
         except Exception as e:
             log.exception("[Runtime] handler error: %s %s", req.method, path)
             return (500, {'content-type': 'application/json'},
@@ -847,14 +1013,24 @@ class EndpointRuntime(PluginHostBase):
     async def _call(self, dst, method, path, body, headers, timeout):
         req = protocol.make_request(self._name, dst, method, path,
                                     headers=headers, body=body)
+        # Pack before parking the future: a request that cannot be sent
+        # fails now instead of waiting out the call timeout.
+        try:
+            data = protocol.pack_message(req, cap=self._frame_cap)
+        except protocol.FrameTooLarge as e:
+            return RuntimeResponse(413, {'content-type': 'application/json'},
+                                   error_body(413, str(e)))
         fut = self._work_loop.create_future()
         self._pending[req.corr_id] = fut
-        self._emit(req)
         try:
+            if not self._enqueue(data, req.kind):
+                # a ConnectionError, so retry sets written for a lost
+                # connection (TimeoutError / ConnectionError) apply
+                raise ConnectionError(f"request to {dst!r} not sent: "
+                                      f"transport not up")
             resp = await asyncio.wait_for(fut, timeout=timeout)
-        except Exception:
+        finally:
             self._pending.pop(req.corr_id, None)
-            raise
         return RuntimeResponse(resp.status, dict(resp.headers), bytes(resp.body))
 
     def call(self, dst: str, method: str, path: str, *,
@@ -917,11 +1093,29 @@ class EndpointRuntime(PluginHostBase):
                           plugin_name: Optional[str] = None,
                           topic: Optional[str] = None,
                           callback: Callable = None,
-                          with_meta: bool = False) -> None:
+                          with_meta: bool = False,
+                          session: Optional[str] = None) -> None:
         """Register an event callback and auto-``subscribe`` for its pattern.
 
         Tuple semantics: ``None`` is a wildcard; filtering happens at the
         boundary.
+
+        With *session* the callback gets only that session's events plus the
+        session-less ones (plugin-level notifications, and everything from an
+        older endpoint) — other sessions' events are dropped locally, before
+        they reach the callback queue.  Where the broker advertises
+        ``session_events`` in topology and *endpoint_id* and *plugin_name*
+        are given, the broker filters as well: the subscription then carries
+        the session, and the broker sends that session's events and the
+        session-less ones only (a session pattern narrows session-stamped
+        events, session-less ones always pass).  Otherwise the subscription
+        stays the v1 ``(endpoint, plugin, topic)`` pattern.  The form
+        follows the broker capability as topology changes
+        (:meth:`_rescope_sessions`).  An empty *session* is ``None``.
+        :meth:`rescope_callback` moves a registration to another session.
+
+        The broker subscription is counted per wire pattern: ``subscribe``
+        on its first registration, ``unsubscribe`` when its last one goes.
 
         By default the callback is invoked as
         ``callback(endpoint, plugin, topic, data)``.  With *with_meta* it is
@@ -933,28 +1127,154 @@ class EndpointRuntime(PluginHostBase):
         """
         if callback is None:
             raise ValueError("callback is required")
+        session = session or None
+        # a pattern the broker cannot parse raises here, before any state
+        # changes: the runtime never sends one (the broker's skip of a
+        # malformed pattern is a defense only)
+        protocol.SubscribePattern(endpoint=endpoint_id, plugin=plugin_name,
+                                  topic=topic, session=session)
         key = (endpoint_id, plugin_name, topic)
         with self._cb_lock:
-            self._callbacks.setdefault(key, []).append((callback, with_meta))
-        self._emit(protocol.Subscribe(
-            src=self._name,
-            patterns=[protocol.SubscribePattern(
-                endpoint=endpoint_id, plugin=plugin_name, topic=topic)]))
+            self._callbacks.setdefault(key, []).append(
+                (callback, with_meta, session))
+            # under the lock: frames go out in the order the counts changed
+            self._move_wire([], [self._wire_key(key, session)])
 
     def unregister_callback(self, endpoint_id: Optional[str] = None,
                             plugin_name: Optional[str] = None,
                             topic: Optional[str] = None,
-                            callback: Callable = None) -> None:
+                            callback: Callable = None,
+                            session: Any = _ANY) -> None:
+        """Unregister *callback* for this pattern — all its registrations,
+        or only those of *session* when it is given (``None``: the unscoped
+        ones).  Callbacks match by equality, so a bound method (a new object
+        on every attribute access) unregisters as passed at registration.
+
+        The broker ``unsubscribe`` goes out only when the call removed a
+        registration and none is left on its wire pattern: one consumer's
+        unregister must not cut the subscription another one (or another
+        session's callback) on this runtime still relies on.
+        """
+        if session is not _ANY:
+            session = session or None
         key = (endpoint_id, plugin_name, topic)
         with self._cb_lock:
-            cbs = self._callbacks.get(key)
-            if cbs:
-                self._callbacks[key] = [(cb, m) for (cb, m) in cbs
-                                        if cb is not callback]
-        self._emit(protocol.Unsubscribe(
-            src=self._name,
-            patterns=[protocol.SubscribePattern(
-                endpoint=endpoint_id, plugin=plugin_name, topic=topic)]))
+            keep, gone = [], []
+            for (cb, m, s) in self._callbacks.get(key, []):
+                if cb == callback and (session is _ANY or s == session):
+                    gone.append(s)
+                else:
+                    keep.append((cb, m, s))
+            if keep:
+                self._callbacks[key] = keep
+            else:
+                self._callbacks.pop(key, None)
+            # the last registration of a wire pattern withdraws it
+            self._move_wire([self._wire_key(key, s) for s in gone], [])
+
+    def rescope_callback(self, endpoint_id: Optional[str] = None,
+                         plugin_name: Optional[str] = None,
+                         topic: Optional[str] = None,
+                         callback: Callable = None,
+                         session: Optional[str] = None,
+                         new_session: Optional[str] = None) -> bool:
+        """Move the registrations of *callback* for this pattern from
+        *session* to *new_session* in one step under the registry lock, so
+        the local filter never passes an event to both scopes, or to
+        neither.  Returns ``False`` when there was nothing to move.
+
+        Where the broker routes sessions, the broker pattern moves too (the
+        new one subscribed first).  Events of *new_session* the broker
+        ingests before it processes that ``subscribe`` are not delivered: a
+        caller moving to a session that may already be emitting holds the
+        plain pattern across the move (:meth:`hold_subscription` …
+        :meth:`release_subscription`), as ``RhapsodyClient`` does around
+        ``register_session``."""
+        session, new_session = session or None, new_session or None
+        protocol.SubscribePattern(endpoint=endpoint_id, plugin=plugin_name,
+                                  topic=topic,
+                                  session=new_session)  # raises if malformed
+        key = (endpoint_id, plugin_name, topic)
+        with self._cb_lock:
+            cbs = self._callbacks.get(key) or []
+            moved = 0
+            for i, (cb, m, s) in enumerate(cbs):
+                if cb == callback and s == session:
+                    cbs[i] = (cb, m, new_session)
+                    moved += 1
+            self._move_wire([self._wire_key(key, session)] * moved,
+                            [self._wire_key(key, new_session)] * moved)
+            return moved > 0
+
+    def _wire_key(self, key: tuple, session: Optional[str],
+                  routes: Optional[bool] = None) -> tuple:
+        """The broker pattern of a registration on *key* with *session*, as
+        ``(endpoint, plugin, topic, session)``: the session only where the
+        broker routes sessions (*routes*, else the current state; under
+        ``_cb_lock``) and endpoint and plugin are concrete — a sid alone
+        names no stream."""
+        if routes is None:
+            routes = self._broker_routes
+        endpoint, plugin, topic = key
+        if session is not None and routes and endpoint is not None \
+                and plugin is not None:
+            return (endpoint, plugin, topic, session)
+        return (endpoint, plugin, topic, None)
+
+    def _move_wire(self, old: list, new: list) -> None:
+        """Count registrations off the wire patterns *old* and onto *new*
+        (under ``_cb_lock``): ``subscribe`` the patterns that get their
+        first registration, then ``unsubscribe`` those that lost their last
+        one, so no event falls in between."""
+        sub, unsub = [], []
+        for w in new:
+            self._wire_count[w] += 1
+            if self._wire_count[w] == 1:
+                sub.append(w)
+        for w in old:
+            self._wire_count[w] -= 1
+            if self._wire_count[w] <= 0:
+                del self._wire_count[w]
+                unsub.append(w)
+        if not self._subs_live:
+            return                      # disconnected: the resync sends all
+        if sub:
+            self._emit(protocol.Subscribe(src=self._name,
+                                          patterns=self._patterns(sub)))
+        if unsub:
+            self._emit(protocol.Unsubscribe(src=self._name,
+                                            patterns=self._patterns(unsub)))
+
+    @staticmethod
+    def _patterns(wkeys) -> List[protocol.SubscribePattern]:
+        return [protocol.SubscribePattern(endpoint=e, plugin=p, topic=t,
+                                          session=s)
+                for (e, p, t, s) in wkeys]
+
+    def _rescope_sessions(self, broker_routes: bool,
+                          gen: Optional[int] = None) -> None:
+        """Follow the broker's ``session_events`` capability
+        (*broker_routes*), received on connection *gen* (an earlier
+        connection's is ignored).
+
+        When it appears, the session registrations move to session patterns
+        at the broker; when it vanishes, back to the plain pattern (the new
+        form subscribed before the old one is withdrawn, :meth:`_move_wire`).
+        """
+        with self._cb_lock:
+            if gen is not None and gen != self._conn_gen:
+                return                          # an earlier connection's
+            old_routes = self._broker_routes
+            if broker_routes == old_routes:
+                return
+            old, new = [], []
+            for key, cbs in self._callbacks.items():
+                for (_, _, s) in cbs:
+                    if s is not None:
+                        old.append(self._wire_key(key, s, old_routes))
+                        new.append(self._wire_key(key, s, broker_routes))
+            self._broker_routes = broker_routes
+            self._move_wire(old, new)
 
     def register_topology_callback(self, callback: Callable) -> None:
         with self._cb_lock:
@@ -966,18 +1286,69 @@ class EndpointRuntime(PluginHostBase):
                 self._topology_callbacks.remove(callback)
 
     def _resync_subscriptions(self) -> None:
-        """Re-send the full interest set after a (re)connect (state re-sync)."""
+        """Re-send the full interest set after a (re)connect (state re-sync).
+
+        One ``subscribe`` per wire pattern, all in the v1 form: the broker
+        may be another, older one now, which would drop the socket on a
+        session pattern.  The capability is forgotten until the new
+        connection's topology re-scopes the session registrations
+        (:meth:`_rescope_sessions`); a topology frame of an earlier
+        connection cannot (``_conn_gen``).  From here on, registry changes
+        emit frames again (``_subs_live``).
+        """
         with self._cb_lock:
-            keys = list(self._callbacks.keys())
-        if not keys:
-            return
-        self._emit(protocol.Subscribe(
-            src=self._name,
-            patterns=[protocol.SubscribePattern(endpoint=e, plugin=p, topic=t)
-                      for (e, p, t) in keys]))
+            self._conn_gen        += 1
+            self._broker_routes    = False
+            self._subs_live        = True
+            self._wire_count = Counter(
+                (e, p, t, None) for (e, p, t), cbs in self._callbacks.items()
+                for _ in cbs)
+            self._wire_count.update(self._held)
+            if self._wire_count:
+                self._emit(protocol.Subscribe(
+                    src=self._name,
+                    patterns=self._patterns(self._wire_count)))
+
+    def _subs_down(self) -> None:
+        """The transport is down: stop queuing subscription frames."""
+        with self._cb_lock:
+            self._subs_live = False
+
+    def hold_subscription(self, endpoint_id: Optional[str] = None,
+                          plugin_name: Optional[str] = None,
+                          topic: Optional[str] = None) -> None:
+        """Hold the plain ``(endpoint, plugin, topic)`` broker pattern
+        without a callback, until :meth:`release_subscription`.
+
+        A client about to switch sessions holds it across the switch, so
+        that events of the new session the broker routes before the
+        session pattern moves are not filtered out at the broker.  Counted
+        with the registrations (no frame if the pattern is subscribed
+        already)."""
+        protocol.SubscribePattern(endpoint=endpoint_id, plugin=plugin_name,
+                                  topic=topic)  # raises on a malformed one
+        key = (endpoint_id, plugin_name, topic, None)
+        with self._cb_lock:
+            self._held[key] += 1
+            self._move_wire([], [key])
+
+    def release_subscription(self, endpoint_id: Optional[str] = None,
+                             plugin_name: Optional[str] = None,
+                             topic: Optional[str] = None) -> None:
+        """Release one :meth:`hold_subscription` of this pattern."""
+        key = (endpoint_id, plugin_name, topic, None)
+        with self._cb_lock:
+            if self._held[key] <= 0:
+                del self._held[key]
+                return
+            self._held[key] -= 1
+            if not self._held[key]:
+                del self._held[key]
+            self._move_wire([key], [])
 
     def _on_event(self, ev: protocol.Event) -> None:
         endpoint, plugin, topic = ev.src, ev.plugin, ev.topic
+        session = ev.session or None
         data = ev.data
         with self._cb_lock:
             matched: List[tuple] = []
@@ -985,19 +1356,30 @@ class EndpointRuntime(PluginHostBase):
                 if (e is None or e == endpoint) and \
                    (p is None or p == plugin) and \
                    (t is None or t == topic):
-                    matched.extend(cbs)
+                    # a session callback skips other sessions' events here,
+                    # before they take room in the callback queue
+                    matched.extend((cb, m) for (cb, m, s) in cbs
+                                   if s is None or session is None
+                                   or s == session)
         meta = None
         for cb, with_meta in matched:
             if with_meta:
                 if meta is None:
-                    meta = {'seq': ev.seq, 'ts': ev.ts, 'session': ev.session}
+                    meta = {'seq': ev.seq, 'ts': ev.ts, 'session': session}
                 self._cb.submit(cb, endpoint, plugin, topic, data, meta)
             else:
                 self._cb.submit(cb, endpoint, plugin, topic, data)
 
-    def _on_topology(self, msg: protocol.Topology) -> None:
-        new_topo = {name: info.model_dump()
-                    for name, info in msg.participants.items()}
+    def _on_topology(self, msg: protocol.Topology,
+                     gen: Optional[int] = None) -> None:
+        raw = {name: info.model_dump()
+               for name, info in msg.participants.items()}
+        # consumers see plugins only, never the reserved keys
+        new_topo = protocol.public_topology(raw)
+        bcaps = (raw.get(protocol.BROKER_NAME) or {}).get('plugins') or {}
+        self._rescope_sessions(
+            bool((bcaps.get(protocol.BROKER_CAPS) or {}).get('session_events')),
+            gen)
         prev = self._topology
         self._topology = new_topo
         # One-shot ``lost`` synthesis — a single diff feeding two consumers
@@ -1010,8 +1392,8 @@ class EndpointRuntime(PluginHostBase):
             cbs = list(self._topology_callbacks)
         for cb in cbs:
             self._cb.submit(cb, participants)
-        # Served plugins react to the rich topology (owner-liveness → session
-        # reclaim-drain in plugin_base).  Consumers have no served plugins.
+        # Served plugins react to the rich topology (e.g. the dispatcher's
+        # child-endpoint liveness).  Consumers have no served plugins.
         if self._plugins:
             for plugin in list(self._plugins.values()):
                 self._work_loop.create_task(
@@ -1056,7 +1438,8 @@ class EndpointRuntime(PluginHostBase):
         if msg.op in ('shutdown', 'terminate'):
             log.info("[Runtime] control %s received; closing connection",
                      msg.op)
-            self._stopping = True
+            self._stopping   = True
+            self._terminated = True
             if self._transport_loop is not None:
                 asyncio.run_coroutine_threadsafe(
                     self._graceful_close(), self._transport_loop)
@@ -1066,7 +1449,8 @@ class EndpointRuntime(PluginHostBase):
     # ── notifications from served plugins ──────────────────────────────
 
     def send_notification(self, plugin_name: str, topic: str,
-                          data: Dict[str, Any]) -> None:
+                          data: Dict[str, Any],
+                          session: Optional[str] = None) -> None:
         """Turn a served plugin's notification into a broker ``event`` frame.
 
         A plain sync method (the body only packs + hands off to the transport
@@ -1074,11 +1458,31 @@ class EndpointRuntime(PluginHostBase):
         one obvious way, matching the rest of the consumer-facing API.
 
         ``seq`` is a placeholder (0) — the broker stamps the authoritative
-        ``seq``/``ts`` on ingest.
+        ``seq``/``ts`` on ingest, per ``(endpoint, plugin, session)`` when
+        *session* is set.
         """
         ev = protocol.Event(src=self._name, plugin=plugin_name, topic=topic,
-                            session=None, ts=0.0, seq=0, data=data)
+                            session=session, ts=0.0, seq=0, data=data)
         self._emit(ev)
+
+    def disconnect_endpoint(self, name: str) -> bool:
+        """Send the broker a ``disconnect`` control for endpoint *name*.
+
+        The broker removes the participant and sends it ``terminate``; its
+        runtime stops (``on_host_stop``) and the endpoint exits.  Same
+        control the gateway's ``/endpoint/disconnect`` drives.  Returns True
+        when the frame was queued for sending (not that the endpoint is
+        gone).  Used by ``plugin_psij`` to stop an endpoint job it launched
+        before cancelling the job.
+        """
+        msg = protocol.Control(src=self._name, dst=protocol.BROKER_NAME,
+                               op='disconnect', data={'name': name})
+        try:
+            data = protocol.pack_message(msg, cap=self._frame_cap)
+        except protocol.ProtocolError as e:
+            log.error("[Runtime] failed to pack disconnect control: %s", e)
+            return False
+        return self._enqueue(data, msg.kind)
 
     # ── topology snapshot access ───────────────────────────────────────
 

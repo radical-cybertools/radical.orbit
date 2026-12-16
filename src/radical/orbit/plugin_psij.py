@@ -17,6 +17,7 @@ PluginPSIJ    Registers the plugin with the endpoint, adds URL routes, and wires
 
 import asyncio
 import logging
+import math
 import os
 import pathlib
 import shutil
@@ -33,6 +34,7 @@ import psij
 
 from . import batch_system
 from . import tunnel
+from . import utils
 from .plugin_base import Plugin
 from .plugin_session_base import PluginSession
 from .client import PluginClient
@@ -60,8 +62,26 @@ PSIJ_POLL_INTERVAL = 5.0
 # RUNNING — beyond this we conclude the job left the queue and bail
 UNKNOWN_TOLERANCE = 3
 
-# Persistent directory for job stdout/stderr capture
-_OUTPUT_BASE = pathlib.Path.home() / '.radical' / 'orbit' / 'psij' / 'output'
+# Where this plugin writes: job stdout/stderr capture under ``output/``
+# and psij's own work directory (generated launch scripts) under ``work/``.
+# ``$RADICAL_ORBIT_PSIJ_DIR`` moves the whole tree -- HPC home directories
+# are quota'd, and a full home made every ``submit_tunneled`` on a
+# Perlmutter compute node fail with "[Errno 122] Disk quota exceeded"
+# (2026-09-08).  Resolved per call so an operator or a test can set it
+# after import.
+_PSIJ_DIR_ENV = 'RADICAL_ORBIT_PSIJ_DIR'
+
+
+def _psij_dir() -> pathlib.Path:
+    raw = os.environ.get(_PSIJ_DIR_ENV)
+    if raw:
+        return pathlib.Path(raw).expanduser()
+    return utils.orbit_dir() / 'psij'
+
+
+def _output_base() -> pathlib.Path:
+    return _psij_dir() / 'output'
+
 
 # Maximum age (days) for stale output directories cleaned up on session creation
 _OUTPUT_MAX_AGE_DAYS = 7
@@ -76,6 +96,31 @@ _KEEP_PSIJ_FILES = os.environ.get('RADICAL_ORBIT_PSIJ_KEEP_FILES', '').lower() \
 
 # Terminal states that don't need further polling
 TERMINAL_STATES = {'COMPLETED', 'FAILED', 'CANCELED'}
+
+# Graceful cancel of endpoint jobs (``submit_tunneled``): ``cancel_job`` first
+# asks the broker to disconnect the child endpoint (which then unregisters,
+# runs ``on_host_stop`` and exits) and waits up to this many seconds for the
+# job to end before falling back to ``job.cancel()`` (``scancel`` / ``qdel``,
+# which signals every process of the job at once).  ``0`` disables the
+# graceful step.  Resolved per call, like ``$RADICAL_ORBIT_PSIJ_DIR``.
+_CANCEL_GRACE_ENV = 'RADICAL_ORBIT_PSIJ_CANCEL_GRACE'
+CANCEL_GRACE      = 30.0
+CANCEL_POLL       = 1.0     # job-state poll interval within the grace period
+
+
+def _cancel_grace() -> float:
+    raw = os.environ.get(_CANCEL_GRACE_ENV, '').strip()
+    if not raw:
+        return CANCEL_GRACE
+    try:
+        grace = float(raw)
+        if grace < 0 or not math.isfinite(grace):
+            raise ValueError(raw)
+        return grace
+    except ValueError:
+        log.warning("[psij] ignoring invalid $%s=%r, using %.0f s",
+                    _CANCEL_GRACE_ENV, raw, CANCEL_GRACE)
+        return CANCEL_GRACE
 
 
 def _normalize_state(state) -> str:
@@ -132,9 +177,16 @@ class PSIJSession(PluginSession):
         self._poll_task = None
 
         # Persistent output directory for this session's job stdout/stderr
-        self._output_dir = _OUTPUT_BASE / sid
+        self._output_dir = _output_base() / sid
         self._cleanup_stale_output()
         self._output_dir.mkdir(parents=True, exist_ok=True)
+
+    def is_busy(self) -> bool:
+        """Probed at the idle deadline: busy while a job is not terminal --
+        reaping the session would stop its status polling and remove the
+        running jobs' output dir.  A copy: psij threads mutate ``_jobs``."""
+        return any(self._job_states.get(j) not in TERMINAL_STATES
+                   for j in list(self._jobs))
 
     def _effective_state(self, job_id: str, raw_state: str) -> str:
         """Map a psij state to what the caller should see.
@@ -147,14 +199,18 @@ class PSIJSession(PluginSession):
         """
         if job_id in self._cancelled_jobs and raw_state in ('COMPLETED', 'FAILED'):
             return 'CANCELED'
+        known = self._job_states.get(job_id)
+        if known in TERMINAL_STATES and raw_state not in TERMINAL_STATES:
+            return known    # e.g. a failed submit: psij still says NEW
         return raw_state
 
     def _cleanup_stale_output(self) -> None:
         """Remove output directories older than _OUTPUT_MAX_AGE_DAYS."""
-        if not _OUTPUT_BASE.exists():
+        base = _output_base()
+        if not base.exists():
             return
         cutoff = time.time() - _OUTPUT_MAX_AGE_DAYS * 86400
-        for entry in _OUTPUT_BASE.iterdir():
+        for entry in base.iterdir():
             if not entry.is_dir() or entry == self._output_dir:
                 continue
             try:
@@ -180,6 +236,9 @@ class PSIJSession(PluginSession):
             return
         if status is None:
             status = job.status
+        if self._job_states.get(job_id) in TERMINAL_STATES:
+            return      # terminal is final (a requested cancel remaps a
+                        # racing end before it is recorded: _effective_state)
         state = self._effective_state(job_id, _normalize_state(status.state))
         if state == self._job_states.get(job_id):
             return
@@ -193,11 +252,31 @@ class PSIJSession(PluginSession):
             "stderr":    _read_output_file(job, 'stderr_path') if is_terminal else "",
         })
 
-    async def submit_job(self, job_spec_dict: Dict[str, Any], executor_name: str = 'local') -> Dict[str, Any]:
+    async def submit_job(self, job_spec_dict: Dict[str, Any],
+                         executor_name: str = 'local',
+                         endpoint_name: 'str | None' = None,
+                         endpoint_owned: bool = False) -> Dict[str, Any]:
         '''
         Submit a job via PSIJ.
+
+        *endpoint_name* marks a job that runs an ORBIT endpoint
+        (``submit_tunneled``): its output survives :meth:`close`, and with
+        *endpoint_owned* (the name was not connected at submit time)
+        :meth:`cancel_job` may stop that endpoint through ORBIT first.
         '''
         try:
+
+            # ``auto``: the batch system of the host this session runs on --
+            # the submitting endpoint knows its scheduler, its caller (e.g.
+            # a task dispatcher on a broker outside the facility) may not
+            backend = batch_system.detect_batch_system()
+            if executor_name == 'auto':
+                executor_name = backend.psij_executor
+                queue = (job_spec_dict.get('attributes')
+                         or {}).get('queue_name')
+                if executor_name == 'local' and queue:
+                    log.warning("[psij] no batch system detected on this "
+                                "host: job for queue %r runs locally", queue)
 
             spec = psij.JobSpec()
             executable = job_spec_dict.get('executable')
@@ -234,7 +313,6 @@ class PSIJSession(PluginSession):
             # filesystems= on every submission, which the UI / Python API
             # users are not expected to know.  Only applied when the
             # chosen executor matches the detected backend.
-            backend = batch_system.detect_batch_system()
             defaults = (backend.default_custom_attributes()
                         if backend.psij_executor == executor_name else {})
             caller_ca = dict(job_spec_dict.get('custom_attributes') or {})
@@ -259,20 +337,21 @@ class PSIJSession(PluginSession):
 
             # ``keep_files=True`` only meaningful for batch-scheduler
             # executors (slurm/pbs/lsf/cobalt/...).  ``local`` ignores it.
-            ex_config = None
+            work_dir = _psij_dir() / 'work'
+            work_dir.mkdir(parents=True, exist_ok=True)
             if _KEEP_PSIJ_FILES and executor_name in ('slurm', 'pbs', 'lsf',
                                                        'cobalt', 'flux'):
                 from psij.executors.batch.batch_scheduler_executor \
                     import BatchSchedulerExecutorConfig
-                ex_config = BatchSchedulerExecutorConfig(keep_files=True)
+                ex_config = BatchSchedulerExecutorConfig(
+                    keep_files=True, work_directory=work_dir)
                 log.info("[psij] RADICAL_ORBIT_PSIJ_KEEP_FILES set: "
                          "executor=%s keep_files=True", executor_name)
-
-            if ex_config is not None:
-                ex = psij.JobExecutor.get_instance(executor_name,
-                                                    config=ex_config)
             else:
-                ex = psij.JobExecutor.get_instance(executor_name)
+                ex_config = psij.JobExecutorConfig(work_directory=work_dir)
+
+            ex = psij.JobExecutor.get_instance(executor_name,
+                                                config=ex_config)
 
             # Set poll interval for status updates
             if hasattr(ex, 'poll_interval'):
@@ -292,6 +371,9 @@ class PSIJSession(PluginSession):
                 'node_count':  attribs.get('node_count'),
                 'duration':    attribs.get('duration'),
             }
+            if endpoint_name:
+                self._job_meta[job.id]['endpoint_name']  = endpoint_name
+                self._job_meta[job.id]['endpoint_owned'] = endpoint_owned
 
             # Register status callback BEFORE submit so no transitions are
             # missed; it shares the dedupe/payload path with the poll loop.
@@ -302,7 +384,19 @@ class PSIJSession(PluginSession):
 
             job.set_job_status_callback(_on_status)
 
-            ex.submit(job)
+            try:
+                ex.submit(job)
+            except Exception as e:
+                # never submitted: no further state will arrive from psij.
+                # Record and notify FAILED (stays visible, stops pinning) --
+                # unless psij's callback already reported a terminal state
+                if self._job_states.get(job.id) not in TERMINAL_STATES:
+                    self._job_states[job.id] = 'FAILED'
+                    self.notify("job_status", {
+                        "job_id": job.id, "state": 'FAILED',
+                        "exit_code": None, "stdout": "",
+                        "stderr": f"submit failed: {e}"})
+                raise
 
             # Start background polling for job status updates
             self._start_polling()
@@ -377,27 +471,142 @@ class PSIJSession(PluginSession):
             })
         return {"jobs": jobs}
 
-    async def cancel_job(self, job_id: str) -> Dict[str, Any]:
+    async def cancel_job(self, job_id: str,
+                         stop_endpoint=None) -> Dict[str, Any]:
         '''
         Cancel a job.
+
+        For an *active* job that runs an endpoint this plugin launched,
+        *stop_endpoint* (``name -> bool``, True when the stop request was
+        sent) asks ORBIT to stop that endpoint first; the job then gets
+        ``_cancel_grace()`` seconds to end on its own.  Only a confirmed end
+        (a terminal state from psij or the batch system) skips
+        ``job.cancel()`` and reports ``graceful: True``; otherwise the job is
+        cancelled as well and the reply carries ``graceful: False``,
+        ``endpoint_stopped: True``.  Other jobs (and calls without
+        *stop_endpoint*) are cancelled at once, as before.
         '''
         job = self._jobs.get(job_id)
         if not job:
             raise HTTPException(status_code=404, detail=f"Job {job_id} not found")
 
         # Record intent *before* calling cancel() so any status update
-        # that races with qdel gets mapped through _effective_state.
-        self._cancelled_jobs.add(job_id)
+        # that races with qdel gets mapped through _effective_state -- but
+        # not for a job already finished: its final state stands
+        sent    = False
+        outcome = None
+        if self._job_states.get(job_id) not in TERMINAL_STATES:
+            self._cancelled_jobs.add(job_id)
+
+            meta  = self._job_meta.get(job_id, {})
+            name  = meta.get('endpoint_name') if meta.get('endpoint_owned') \
+                    else None
+            grace = _cancel_grace() if name and stop_endpoint else 0
+            # A job that is not running cannot have registered the endpoint
+            # under that name: whatever holds the name is not ours.
+            if grace > 0 and not await self._job_active(job_id):
+                log.info("[psij] cancel job %s: not running, endpoint %s not "
+                         "stopped through ORBIT", job_id, name)
+                grace = 0
+            if grace > 0:
+                try:
+                    sent = bool(stop_endpoint(name))
+                except Exception as e:
+                    log.warning("[psij] stopping endpoint %s failed: %s",
+                                name, e)
+            if sent:
+                log.info("[psij] cancel job %s: asked ORBIT to stop endpoint "
+                         "%s, waiting up to %.0f s", job_id, name, grace)
+                outcome = await self._wait_final(job_id, grace)
+                if outcome == 'ended':
+                    log.info("[psij] cancel job %s: endpoint %s stopped, job "
+                             "ended without a batch cancel", job_id, name)
+                    return {"job_id": job_id, "status": "canceled",
+                            "graceful": True}
+                if outcome == 'gone':
+                    log.info("[psij] cancel job %s: left the queue after "
+                             "stopping endpoint %s (end not confirmed) -- "
+                             "cancelling it anyway", job_id, name)
+                else:
+                    log.warning("[psij] cancel job %s: still running %.0f s "
+                                "after stopping endpoint %s -- cancelling the "
+                                "job", job_id, grace, name)
         try:
             job.cancel()
-            return {"job_id": job_id, "status": "canceled"}
         except Exception as e:
+            # also after 'gone': cancelling an ended job is a no-op for psij
+            # (final state) and scancel -Q, so an error here is a real failure
+            # (e.g. the slurmctld outage that made squeue answer UNKNOWN)
             log.exception("Job cancellation failed: %s", e)
             raise HTTPException(status_code=500, detail=str(e)) from e
+        ret = {"job_id": job_id, "status": "canceled"}
+        if sent:
+            ret.update(graceful=False, endpoint_stopped=True)
+        return ret
+
+    def _batch_backend(self, job_id: str):
+        """The detected batch backend if *job_id* went through its executor
+        (the native id of a ``local`` job is a pid, not a batch job id),
+        else None."""
+        meta    = self._job_meta.get(job_id, {})
+        backend = batch_system.detect_batch_system()
+        if self._jobs[job_id].native_id is not None \
+                and backend.psij_executor == meta.get('executor') \
+                and backend.psij_executor != 'local':
+            return backend
+        return None
+
+    async def _job_active(self, job_id: str) -> bool:
+        """Running now: psij says ACTIVE, or (psij polls the queue only every
+        30 s) the batch system says RUNNING."""
+        job = self._jobs[job_id]
+        if _normalize_state(job.status.state) == 'ACTIVE':
+            return True
+        backend = self._batch_backend(job_id)
+        return backend is not None and await asyncio.to_thread(
+            backend.job_state, job.native_id) == batch_system.STATE_RUNNING
+
+    async def _wait_final(self, job_id: str, grace: float) -> 'str | None':
+        """Wait up to *grace* seconds for *job_id* to end.
+
+        Returns ``'ended'`` for a terminal state from psij or the batch
+        system, ``'gone'`` when the batch system lost the job after having
+        seen it (``UNKNOWN`` ``UNKNOWN_TOLERANCE`` times in a row: squeue
+        drops a finished job from its default listing at once on Perlmutter,
+        but also answers UNKNOWN when it fails -- so not a confirmed end),
+        and None on timeout.  psij notices a batch job's end only at its
+        queue poll (30 s by default), hence the batch system is asked too."""
+        job      = self._jobs[job_id]
+        backend  = self._batch_backend(job_id)
+        deadline = time.monotonic() + grace
+        seen     = False      # batch state other than UNKNOWN seen
+        unknown  = 0          # consecutive UNKNOWN polls after that
+        while True:
+            if _normalize_state(job.status.state) in TERMINAL_STATES:
+                return 'ended'
+            if backend is not None:
+                state = await asyncio.to_thread(backend.job_state,
+                                                job.native_id)
+                if state in batch_system.TERMINAL_STATES:
+                    return 'ended'
+                if state != batch_system.STATE_UNKNOWN:
+                    seen, unknown = True, 0
+                elif seen:
+                    unknown += 1
+                    if unknown >= UNKNOWN_TOLERANCE:
+                        return 'gone'
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            await asyncio.sleep(min(CANCEL_POLL, remaining))
 
     async def close(self) -> dict:
         '''
         Close the session and stop polling.
+
+        The output directory is removed -- except the stdout/stderr of
+        endpoint jobs (``submit_tunneled``), which are kept for post-mortem
+        (their paths are logged) and age out with the stale-output cleanup.
         '''
         if self._poll_task:
             self._poll_task.cancel()
@@ -407,8 +616,26 @@ class PSIJSession(PluginSession):
                 pass
             self._poll_task = None
 
+        keep = [jid for jid, meta in self._job_meta.items()
+                if meta.get('endpoint_name')]
+        if keep and self._output_dir.exists():
+            for jid in list(self._jobs):
+                if jid in keep:
+                    continue
+                for ext in ('out', 'err'):
+                    try:
+                        (self._output_dir / f"{jid}.{ext}").unlink(
+                            missing_ok=True)
+                    except Exception as e:
+                        log.debug("Failed to remove output of %s: %s", jid, e)
+            for jid in keep:
+                log.info("[psij] session %s closed: kept output of endpoint "
+                         "job %s (endpoint %s): %s.{out,err}", self.sid, jid,
+                         self._job_meta[jid]['endpoint_name'],
+                         self._output_dir / jid)
+
         # Clean up this session's output directory
-        if self._output_dir.exists():
+        elif self._output_dir.exists():
             try:
                 shutil.rmtree(self._output_dir)
             except Exception as e:
@@ -552,6 +779,8 @@ class PSIJClient(PluginClient):
             job_spec: PsiJ job specification dict.  ``arguments`` must
                       include ``-n <endpoint_name>``.
             executor: PsiJ executor name (default: ``"local"``).
+                      ``"auto"``: that of the batch system the endpoint
+                      detects (``"local"`` if none).
             tunnel:   SSH tunnel mode for the child's broker connection.
                       One of:
 
@@ -607,7 +836,7 @@ class PSIJClient(PluginClient):
 
             - ``endpoint_name`` — echoed back.
             - ``status`` — one of ``"pending"``, ``"active"``, ``"failed"``,
-              ``"done"``, or ``"no_tunnel"``.
+                ``"done"``, or ``"no_tunnel"``.
             - ``port`` — assigned tunnel port (int) once active, else null.
             - ``pid`` — SSH process PID, once spawned, else null.
         """
@@ -626,6 +855,7 @@ class PluginPSIJ(Plugin):
     '''
 
     plugin_name = "psij"
+    default_roles = ('login', 'standalone')
     session_class = PSIJSession
     client_class = PSIJClient
     version = '0.0.1'
@@ -751,7 +981,44 @@ class PluginPSIJ(Plugin):
     async def cancel_job(self, request: Request) -> dict:
         sid = request.path_params['sid']
         job_id = request.path_params['job_id']
-        return await self._forward(sid, PSIJSession.cancel_job, job_id=job_id)
+        return await self._forward(sid, PSIJSession.cancel_job, job_id=job_id,
+                                   stop_endpoint=self._stop_endpoint)
+
+    def _endpoint_connected(self, name: str) -> bool:
+        """True if *name* is a live participant: asked of the broker when
+        psij is broker-hosted, else of the host runtime's topology."""
+        caller = getattr(self._app.state, 'broker_caller', None)
+        if caller is not None:
+            return caller.connected(name)
+        svc  = getattr(self._app.state, 'endpoint_service', None)
+        topo = getattr(svc, 'topology', None)
+        if not callable(topo):
+            return False
+        info = topo().get(name)
+        return bool(info) and info.get('liveness') != 'lost'
+
+    def _stop_endpoint(self, name: str) -> bool:
+        """Ask the broker to disconnect (and so terminate) endpoint *name*.
+
+        Only called for an endpoint this plugin launched (``submit_tunneled``,
+        name not connected at submit time).  Broker-hosted psij schedules the
+        broker's own disconnect; on an endpoint it sends the broker the
+        ``disconnect`` control.  Returns False -- the caller then cancels the
+        job right away -- when the host has no control path, *name* is the
+        host itself, or *name* is not connected (a pending job, or the
+        endpoint already gone)."""
+        caller = getattr(self._app.state, 'broker_caller', None)
+        svc    = getattr(self._app.state, 'endpoint_service', None)
+        own    = getattr(self._app.state, 'endpoint_name', None)
+        if name == own or not self._endpoint_connected(name):
+            return False
+        if caller is not None:
+            caller.disconnect_threadsafe(name)
+            return True
+        disconnect = getattr(svc, 'disconnect_endpoint', None)
+        if disconnect is None:
+            return False
+        return disconnect(name)
 
     # ─────────────────────────────────────────────────────────────────────────
     #  Endpoint-job submission with optional reverse SSH tunnel
@@ -791,9 +1058,10 @@ class PluginPSIJ(Plugin):
             JSON with ``job_id``, ``native_id``, and ``endpoint_name``.
 
         Raises:
-            400 if ``tunnel`` is not one of the three string values.
-            422 if ``-n``/``--name`` is missing from ``job_spec.arguments``.
-            409 if a tunnel watcher for the same endpoint name is already active.
+            HTTPException: 400 if ``tunnel`` is not one of the three string
+                values; 422 if ``-n``/``--name`` is missing from
+                ``job_spec.arguments``; 409 if a tunnel watcher for the same
+                endpoint name is already active.
         """
         sid  = request.path_params['sid']
         data = await request.json()
@@ -841,9 +1109,18 @@ class PluginPSIJ(Plugin):
             job_spec = dict(job_spec)
             job_spec['arguments'] = args
 
+        # An endpoint already connected under this name is not ours: cancel
+        # must never stop it (see ``_stop_endpoint``).
+        owned = not self._endpoint_connected(endpoint_name)
+        if not owned:
+            log.warning("[psij] submit_tunneled: endpoint %s is already "
+                        "connected -- cancelling this job will not stop it "
+                        "through ORBIT", endpoint_name)
         resp = await self._forward(sid, PSIJSession.submit_job,
                                    job_spec_dict=job_spec,
-                                   executor_name=executor)
+                                   executor_name=executor,
+                                   endpoint_name=endpoint_name,
+                                   endpoint_owned=owned)
 
         if mode != 'none':
             native_id = resp.get('native_id')

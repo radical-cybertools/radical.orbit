@@ -65,7 +65,7 @@ class QueueInfoSession(PluginSession):
         """
         return await super().close()
 
-    async def get_info(self, user=None, force=False):
+    async def get_info(self, user=None, force=False) -> dict:
         """
         Return queue/partition info.
 
@@ -82,7 +82,7 @@ class QueueInfoSession(PluginSession):
         return await asyncio.to_thread(self._backend.get_info,
                                        user=user, force=force)
 
-    async def list_jobs(self, queue, user=None, force=False):
+    async def list_jobs(self, queue, user=None, force=False) -> dict:
         """
         List jobs in a queue.
 
@@ -100,7 +100,7 @@ class QueueInfoSession(PluginSession):
         return await asyncio.to_thread(self._backend.list_jobs,
                                       queue, user, force)
 
-    async def list_all_jobs(self, user=None, force=False):
+    async def list_all_jobs(self, user=None, force=False) -> dict:
         """
         List all jobs for the user across all partitions.
 
@@ -127,7 +127,7 @@ class QueueInfoSession(PluginSession):
             raise HTTPException(status_code=500, detail=str(exc)) from exc
         return {'job_id': job_id, 'status': 'canceled'}
 
-    async def list_allocations(self, user=None, force=False):
+    async def list_allocations(self, user=None, force=False) -> dict:
         """
         List allocations/projects.
 
@@ -234,8 +234,10 @@ class QueueInfoClient(PluginClient):
         Returns:
             The allocation summary (keys ``job_id``, ``partition``, ``n_nodes``,
             ``nodelist``, ``cpus_per_node``, ``gpus_per_node``, ``account``,
-            ``job_name``, ``runtime``), or ``None`` when the endpoint runs on a
-            login node (outside any batch allocation).
+            ``job_name``, ``runtime``, ``end_time``), or ``None`` when the
+            endpoint runs on a login node (outside any batch allocation).
+            ``runtime`` is the job's time limit; ``end_time`` is the epoch at
+            which the allocation ends, computed on the endpoint.
 
         Raises:
             RuntimeError: Endpoint is inside an allocation but the scheduler did
@@ -285,6 +287,7 @@ class PluginQueueInfo(Plugin):
     """
 
     plugin_name = "queue_info"
+    default_roles = ('login', 'compute', 'standalone')
     session_class = QueueInfoSession
     client_class = QueueInfoClient
     version = '0.0.1'
@@ -381,11 +384,17 @@ class PluginQueueInfo(Plugin):
     async def job_allocation_endpoint(self, request: Request) -> dict:
         """Session-less endpoint: returns current endpoint job allocation info.
 
+        The batch system's summary is passed through **verbatim**, so a key
+        it learns to report -- ``end_time``, the epoch at which this
+        allocation ends -- reaches the caller without a change here.
+
         Response::
 
-            {"allocation": null}                              # login node
-            {"allocation": {"n_nodes": 4, "runtime": 3600}}  # inside a job
-            {"allocation": {"n_nodes": 4, "runtime": null}}  # unlimited walltime
+            {"allocation": null}                             # login node
+            {"allocation": {"n_nodes": 4, "runtime": 3600,
+                            "end_time": 1757000000.0}}       # inside a job
+            {"allocation": {"n_nodes": 4, "runtime": null,
+                            "end_time": null}}               # no time limit
         """
         try:
             alloc = await asyncio.to_thread(self.get_job_allocation)

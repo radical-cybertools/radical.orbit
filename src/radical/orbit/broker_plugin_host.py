@@ -81,12 +81,14 @@ class BrokerPluginHost(PluginHostBase):
     # ------------------------------------------------------------------
 
     async def send_notification(self, plugin_name: str, topic: str,
-                                data: Dict[str, Any]) -> None:
+                                data: Dict[str, Any],
+                                session: Optional[str] = None) -> None:
         try:
             await self._broadcast_fn('notification', {
                 'endpoint'  : self._name,
                 'plugin': plugin_name,
                 'topic' : topic,
+                'session': session,
                 'data'  : data,
             })
         except Exception as e:
@@ -113,8 +115,22 @@ class BrokerPluginHost(PluginHostBase):
             raise HTTPException(status_code=404,
                                 detail=f'No route: {method} {path}')
 
+        # HTTP headers are case-insensitive, but only the gateway path goes
+        # through starlette's normalisation -- an in-process caller
+        # (BrokerCaller) hands its dict over verbatim, so 'Content-Type'
+        # would miss the lookup below and a msgpack body would be parsed
+        # as JSON.
+        headers = {k.lower(): v for k, v in (headers or {}).items()}
+
+        # NOTE: headers are deliberately NOT passed into the shim -- this
+        # path serves gateway and in-process callers, where a client-supplied
+        # `x-orbit-src` must not surface as a trusted owner (see RequestShim).
+        # Only the X-Orbit-Client tag passes: it merely selects how an idle
+        # expiry is logged (an Explorer tab's end is not API misuse).
         content_type = headers.get('content-type', 'application/json')
-        shim = RequestShim(path_params, query_params, body_bytes, content_type)
+        client       = headers.get('x-orbit-client')
+        shim = RequestShim(path_params, query_params, body_bytes, content_type,
+                           {'x-orbit-client': client} if client else None)
 
         try:
             result = await handler(shim)
@@ -164,7 +180,7 @@ class BrokerPluginHost(PluginHostBase):
         """Stop every hosted plugin's background work (broker shutdown path).
 
         Runs on the host loop; drives each plugin's ``shutdown`` hook (cancel
-        cleanup / reclaim-drain tasks, close sessions) so the host loop can be
+        cleanup tasks, close sessions) so the host loop can be
         torn down without pending plugin tasks.
         """
         for pname, plugin in list(self._plugins.items()):

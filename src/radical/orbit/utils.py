@@ -6,6 +6,7 @@ belongs in its own module.
 """
 
 import hmac
+import math
 import os
 import socket
 import ssl
@@ -40,10 +41,49 @@ from typing  import Any, Dict, List, Optional, Tuple
 #  advertised URL from its own (host, port).
 # ─────────────────────────────────────────────────────────────────────────────
 
-DEFAULT_DIR  = Path.home() / '.radical' / 'orbit'
-CERT_FILE    = DEFAULT_DIR / 'broker_cert.pem'
-KEY_FILE     = DEFAULT_DIR / 'broker_key.pem'
-TOKEN_FILE   = DEFAULT_DIR / 'broker.token'
+# The defaults under ``~/.radical/orbit`` are resolved per call, from the
+# current home directory: use the accessors below.  These module attributes
+# are override hooks (``None``: derived); a per-file override wins over a
+# ``DEFAULT_DIR`` override, which wins over the home directory.
+DEFAULT_DIR  = None
+CERT_FILE    = None
+KEY_FILE     = None
+TOKEN_FILE   = None
+
+
+def orbit_dir() -> Path:
+    """The ORBIT config/state root, ``~/.radical/orbit`` (per call)."""
+    if DEFAULT_DIR is not None:
+        return Path(DEFAULT_DIR).expanduser()
+    return Path.home() / '.radical' / 'orbit'
+
+
+def allowed_bases() -> list:
+    """The roots a user-supplied file path may live under (staging,
+    federation scratch): ``~`` and ``/tmp``, both through ``realpath`` (a
+    platform where ``/tmp`` is a symlink, ``/private/tmp``, must not reject
+    every path).  Per call."""
+    return [os.path.realpath(os.path.expanduser('~')),
+            os.path.realpath('/tmp')]
+
+
+def cert_file() -> Path:
+    """Default broker TLS cert file."""
+    return Path(CERT_FILE).expanduser() if CERT_FILE is not None \
+        else orbit_dir() / 'broker_cert.pem'
+
+
+def key_file() -> Path:
+    """Default broker TLS key file."""
+    return Path(KEY_FILE).expanduser() if KEY_FILE is not None \
+        else orbit_dir() / 'broker_key.pem'
+
+
+def token_file() -> Path:
+    """Default broker ingress token file."""
+    return Path(TOKEN_FILE).expanduser() if TOKEN_FILE is not None \
+        else orbit_dir() / 'broker.token'
+
 
 ENV_URL      = 'RADICAL_ORBIT_BROKER_URL'
 ENV_CERT     = 'RADICAL_ORBIT_BROKER_CERT'
@@ -54,6 +94,86 @@ ENV_TOKEN    = 'RADICAL_ORBIT_BROKER_TOKEN'
 def _env(name: str) -> str:
     """Read env var *name*, stripped of surrounding whitespace."""
     return os.environ.get(name, '').strip()
+
+
+# WebSocket permessage-deflate (RFC 7692), negotiated per connection: frames
+# are compressed only when the dialling side offers it and the accepting side
+# accepts it, so mixed settings interoperate.  Deflate dominates large
+# payloads on fast links (1 MiB put/get p50 ~100 ms with, 16-19 ms without,
+# on Perlmutter), so a runtime offers it in ``auto`` mode only when the
+# broker looks remote (TCP connect time >= a threshold).
+ENV_WS_COMPRESSION        = 'RADICAL_ORBIT_WS_COMPRESSION'
+ENV_WS_COMPRESSION_RTT_MS = 'RADICAL_ORBIT_WS_COMPRESSION_RTT_MS'
+WS_COMPRESSION_RTT_MS     = 10.0
+
+_WS_MODES = {'1': 'on',  'true':  'on',  'on':  'on',  'yes': 'on',
+             '0': 'off', 'false': 'off', 'off': 'off', 'no':  'off',
+             'auto': 'auto'}
+
+
+def resolve_ws_compression(value: Any = None, default: str = 'auto') -> str:
+    """Return ``'on'`` / ``'off'`` / ``'auto'`` for the deflate switch.
+
+    Explicit *value* > ``$RADICAL_ORBIT_WS_COMPRESSION`` > *default*.
+    *value* may be a bool (``True`` = on, ``False`` = off), a mode string, or
+    ``None`` (not set).  An unrecognised value raises ``ValueError``.
+    """
+    if isinstance(value, bool):
+        return 'on' if value else 'off'
+    src, raw = ('setting', value) if value is not None \
+        else (f'${ENV_WS_COMPRESSION}', _env(ENV_WS_COMPRESSION))
+    raw = str(raw).strip().lower()
+    if not raw:
+        return default
+    if raw not in _WS_MODES:
+        raise ValueError(f"ws_compression {src}={raw!r}: expected on/off/auto "
+                         f"(or 1/true/yes, 0/false/no)")
+    return _WS_MODES[raw]
+
+
+def resolve_ws_compression_rtt_ms(value: Optional[float] = None) -> float:
+    """``auto`` threshold (ms): explicit > env > ``WS_COMPRESSION_RTT_MS``."""
+    if value is not None:
+        return float(value)
+    raw = _env(ENV_WS_COMPRESSION_RTT_MS)
+    if not raw:
+        return WS_COMPRESSION_RTT_MS
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"${ENV_WS_COMPRESSION_RTT_MS}={raw!r}: expected a "
+                         f"number of milliseconds") from None
+
+
+# The WebSocket keepalive deadline (s): a socket whose pong is this late is
+# closed, on the broker (uvicorn ``ws_ping_timeout``) and in every runtime
+# (``websockets`` ``ping_timeout``).  One variable for both ends: a broker
+# whose loop stalls longer than this under load drops every connection at
+# once (a broker hosting hundreds of in-process participants, e.g. one per
+# DT service session), so a deployment raises it on both sides together.
+ENV_PING_TIMEOUT = 'RADICAL_ORBIT_PING_TIMEOUT'
+PING_TIMEOUT     = 3.0
+
+
+def resolve_ping_timeout(value: Optional[float] = None) -> Optional[float]:
+    """Keepalive deadline (s): explicit > ``$RADICAL_ORBIT_PING_TIMEOUT`` >
+    ``PING_TIMEOUT``.  ``0`` disables the deadline (``None`` is returned,
+    which uvicorn and ``websockets`` take as "no deadline"); a negative or
+    non-numeric value raises ``ValueError``."""
+    if value is None:
+        src, raw = f'${ENV_PING_TIMEOUT}', _env(ENV_PING_TIMEOUT)
+        if not raw:
+            return PING_TIMEOUT
+    else:
+        src, raw = 'setting', value
+    try:
+        timeout = float(raw)
+    except (TypeError, ValueError):
+        timeout = -1.0
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError(f"ping_timeout {src}={raw!r}: expected a number of "
+                         f"seconds (0 disables)")
+    return timeout or None
 
 
 # Cookie the browser/SSE path carries (set by the broker's POST /auth).  The
@@ -187,10 +307,10 @@ def resolve_broker_cert(cli: Optional[str] = None) -> Tuple[Path, str]:
     yields a path, ``FileNotFoundError`` if the path does not exist,
     ``ssl.SSLError`` if the file is not a valid cert.
     """
-    path, source = _resolve_path_value(cli, ENV_CERT, CERT_FILE)
+    path, source = _resolve_path_value(cli, ENV_CERT, cert_file())
     if path is None:
         raise ValueError(f"TLS cert required (no CLI arg, ${ENV_CERT} unset, "
-                         f"no file at {CERT_FILE})")
+                         f"no file at {cert_file()})")
     if not path.exists():
         raise FileNotFoundError(f"TLS cert not found: {path}")
     ctx = ssl.create_default_context()
@@ -211,11 +331,11 @@ def resolve_broker_key(cli: Optional[str] = None, *,
 
     Returns ``(path, source)``.
     """
-    path, source = _resolve_path_value(cli, ENV_KEY, KEY_FILE)
+    path, source = _resolve_path_value(cli, ENV_KEY, key_file())
     if path is None:
         raise ValueError(
             f"TLS key required for role='broker' (no CLI arg, "
-            f"${ENV_KEY} unset, no file at {KEY_FILE})")
+            f"${ENV_KEY} unset, no file at {key_file()})")
     if not path.exists():
         raise FileNotFoundError(f"TLS key not found: {path}")
 
@@ -270,7 +390,7 @@ def _read_token_file(path: Optional[Path] = None) -> Optional[str]:
     surface loudly rather than be masked as "no token".
     """
     if path is None:
-        path = TOKEN_FILE
+        path = token_file()
     try:
         text = path.read_text().strip()
     except FileNotFoundError:
@@ -308,14 +428,18 @@ def tokens_match(provided: Any, expected: Any) -> bool:
     return hmac.compare_digest(provided, expected)
 
 
+# Host roles returned by :func:`host_role`; plugins name them in
+# ``Plugin.default_roles``.
+HOST_ROLES = ('broker', 'login', 'compute', 'standalone')
+
+
 def host_role(app: Any) -> Dict[str, Any]:
     """Classify the host that *app* is running on.
 
     Single source of truth for role / scheduler / executor detection
     across the codebase.  Returns a dict with these fields:
 
-    - ``role``           — one of ``'broker'`` / ``'login'`` /
-                           ``'compute'`` / ``'standalone'``.
+    - ``role``           — one of :data:`HOST_ROLES`.
     - ``scheduler``      — the detected batch system's full name (e.g.
                            ``'slurm'``, ``'pbs'``, ``'pbs-aurora'``,
                            ``'none'``).

@@ -12,8 +12,11 @@ No test sleeps for more than ~1 s; liveness knobs are injected tiny.
 """
 
 import asyncio
+import json
 import threading
 import time
+
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -317,6 +320,7 @@ async def test_forwarded_call_table_cap_fast_fails_503(make_broker):
         resp = ws1.msgs()[0]
         assert resp.kind == 'response' and resp.status == 503
         assert resp.corr_id == req.corr_id
+        assert dict(resp.headers).get('retry-after') == '1'
         assert not ws2.sent                             # not forwarded to dst
         assert len(broker._calls) == cap                # table did not grow
         assert req.corr_id not in broker._calls
@@ -512,6 +516,104 @@ async def test_event_seq_stamping_session_and_global(make_broker):
 
 
 @pytest.mark.asyncio
+async def test_event_session_seq_keyed_by_src_plugin_session(make_broker):
+    """The session seq is numbered per (src, plugin, session): two plugins'
+    'default' sessions and one sid on two endpoints are independent."""
+    broker = make_broker()
+    await broker.startup()
+    try:
+        cons = FakeWS()
+        await _register(broker, 'c1', cons)
+        broker._events.update_subscription('c1', {'patterns': [{}]}, True)
+        cons.sent.clear()
+
+        for src, plugin, sid in [('e1', 'psij', 'default'),
+                                 ('e1', 'rh',   'default'),
+                                 ('e1', 'psij', 'default'),
+                                 ('e1', 'rh',   'sid-x'),
+                                 ('e2', 'rh',   'sid-x'),
+                                 ('e1', 'rh',   'sid-x')]:
+            await broker._route_frame(
+                src, _event_bytes(src, plugin, 't', session=sid))
+        await asyncio.sleep(0.02)
+
+        # each stream counts on its own, consecutively; a new stream starts
+        # at the broker-wide high-water mark (not at 0)
+        got = [(e.src, e.plugin, e.session, e.seq) for e in cons.msgs()]
+        assert got == [('e1', 'psij', 'default', 0),
+                       ('e1', 'rh',   'default', 1),
+                       ('e1', 'psij', 'default', 1),
+                       ('e1', 'rh',   'sid-x',   2),
+                       ('e2', 'rh',   'sid-x',   3),
+                       ('e1', 'rh',   'sid-x',   3)]
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_broker_hosted_session_notification_keeps_session(make_broker):
+    """A broker-hosted plugin's session notification keeps its session
+    through BrokerPluginHost and _host_broadcast into the event."""
+    from radical.orbit.broker_plugin_host import BrokerPluginHost
+
+    broker = make_broker()
+    await broker.startup()
+    try:
+        cons = FakeWS()
+        await _register(broker, 'c1', cons)
+        broker._events.update_subscription('c1', {'patterns': [{}]}, True)
+        cons.sent.clear()
+
+        host = BrokerPluginHost(plugin_names=[],
+                                broadcast_fn=broker._host_broadcast)
+        await host.send_notification('p', 't', {'k': 1}, session='s')
+        await host.send_notification('p', 't', {'k': 2})
+        await asyncio.sleep(0.02)
+
+        got = [(e.src, e.plugin, e.session, e.seq, e.data)
+               for e in cons.msgs()]
+        assert got == [('broker', 'p', 's',  0, {'k': 1}),
+                       ('broker', 'p', None, 0, {'k': 2})]
+    finally:
+        await broker.shutdown()
+
+
+def test_event_session_seq_table_bounded():
+    """The per-session seq table is LRU-bounded; a pruned stream resumes
+    above every seq it issued before (never backwards)."""
+    from radical.orbit.broker_events import EventRouter
+
+    router = EventRouter({}, lambda *a: None, MagicMock(), 8,
+                         lambda: None)
+    router._session_seq_max = 3
+
+    def _seq(sid):
+        raw = {'kind': 'event', 'plugin': 'p', 'topic': 't',
+               'session': sid, 'data': {}}
+        router.ingest('e1', raw)
+        return raw['seq']
+
+    issued = {}
+
+    def _seq_of(sid):
+        seq = _seq(sid)
+        assert seq > max(issued.get(sid, [-1]))   # never backwards
+        issued.setdefault(sid, []).append(seq)
+        return seq
+
+    assert [_seq_of('a'), _seq_of('a'), _seq_of('b'), _seq_of('c')] \
+        == [0, 1, 2, 3]
+    _seq_of('d')                              # evicts 'a' (least recent)
+    assert len(router._session_seq) == 3
+    assert ('e1', 'p', 'a') not in router._session_seq
+    for _ in range(3):
+        _seq_of('b')                          # 'b' runs ahead
+    assert _seq_of('a') > 1                   # 'a' resumes above its past
+    for sid in 'abcd':
+        _seq_of(sid)
+
+
+@pytest.mark.asyncio
 async def test_subscribe_filtering_exact_wildcard_unsubscribe(make_broker):
     broker = make_broker()
     await broker.startup()
@@ -543,6 +645,234 @@ async def test_subscribe_filtering_exact_wildcard_unsubscribe(make_broker):
         assert c_wild.sent == []
     finally:
         await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_subscribe_session_pattern(make_broker):
+    """A session pattern gets only its session's events of that endpoint
+    plugin (not session-less ones, not the same sid elsewhere); a wildcard
+    pattern gets all; unsubscribing the session pattern removes it."""
+    broker = make_broker()
+    await broker.startup()
+    try:
+        c_sid, c_wild = FakeWS(), FakeWS()
+        await _register(broker, 'c_sid',  c_sid)
+        await _register(broker, 'c_wild', c_wild)
+        sid_pat = {'endpoint': 'e1', 'plugin': 'rh', 'session': 'a'}
+        await broker._route_frame('c_sid',  _subscribe_bytes('c_sid',
+                                                             [sid_pat]))
+        await broker._route_frame('c_wild', _subscribe_bytes('c_wild', [{}]))
+        for ws in (c_sid, c_wild):
+            ws.sent.clear()
+
+        sent = [('e1', 'rh', 'a'), ('e1', 'rh', 'b'), ('e1', 'rh', None),
+                ('e1', 'px', 'a'), ('e2', 'rh', 'a'), ('e1', 'rh', 'a')]
+        for src, plugin, sid in sent:
+            await broker._route_frame(
+                src, _event_bytes(src, plugin, 't', session=sid))
+        await asyncio.sleep(0.02)
+
+        evs = c_sid.msgs()
+        assert [(e.src, e.plugin, e.session) for e in evs] \
+            == [('e1', 'rh', 'a'), ('e1', 'rh', None), ('e1', 'rh', 'a')]
+        assert evs[2].seq == evs[0].seq + 1           # session-less: own seq
+        assert [(e.src, e.plugin, e.session) for e in c_wild.msgs()] == sent
+
+        unsub = protocol.Unsubscribe(
+            src='c_sid', patterns=[protocol.SubscribePattern(**sid_pat)])
+        await broker._route_frame('c_sid', protocol.pack_message(unsub))
+        assert broker._events._subscriptions['c_sid'] == []
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_two_clients_receive_only_their_session(make_broker):
+    """Two clients of one endpoint plugin, one session each: each socket
+    carries only its own session's event frames."""
+    broker = make_broker()
+    await broker.startup()
+    try:
+        ws = {'c1': FakeWS(), 'c2': FakeWS()}
+        for name, sid in (('c1', 'sid-1'), ('c2', 'sid-2')):
+            await _register(broker, name, ws[name])
+            await broker._route_frame(name, _subscribe_bytes(name, [
+                {'endpoint': 'ep', 'plugin': 'rhapsody', 'session': sid}]))
+        for w in ws.values():
+            w.sent.clear()
+
+        for i in range(50):
+            sid = 'sid-1' if i % 5 else 'sid-2'           # 40 vs 10
+            await broker._route_frame('ep', _event_bytes(
+                'ep', 'rhapsody', 'task_status', session=sid))
+        await asyncio.sleep(0.05)
+
+        for name, sid, n in (('c1', 'sid-1', 40), ('c2', 'sid-2', 10)):
+            # only event frames are counted: a coalesced topology
+            # broadcast of the registrations above may land after the
+            # clear (seen on a loaded CI runner)
+            evs = [m for m in ws[name].msgs() if m.kind == 'event']
+            assert len(evs) == n
+            assert {e.session for e in evs} == {sid}
+            seqs = [e.seq for e in evs]                     # no gaps
+            assert seqs == list(range(seqs[0], seqs[0] + n))
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_malformed_subscribe_pattern_rejects_pattern_not_socket(
+        make_broker):
+    """A pattern the broker cannot parse is skipped (logged), the frame's
+    valid patterns still apply, and the frame never escapes _route_frame
+    (which would close the subscriber's socket)."""
+    import msgpack
+    broker = make_broker()
+    await broker.startup()
+    try:
+        cons = FakeWS()
+        await _register(broker, 'c1', cons)
+        for patterns in ([{'plugin': 'p', 'bogus': 1}, {'plugin': 'q'}],
+                         [{'session': ['not', 'a', 'str']}, 'x'],
+                         7):
+            raw = {'kind': 'subscribe', 'version': protocol.PROTOCOL_VERSION,
+                   'id': 'i', 'src': 'c1', 'patterns': patterns}
+            await broker._route_frame('c1', msgpack.packb(raw))
+        raw['kind'] = 'unsubscribe'
+        raw['patterns'] = [{'topic': 't', 'nope': True}]
+        await broker._route_frame('c1', msgpack.packb(raw))
+
+        assert broker._events._subscriptions['c1'] \
+            == [protocol.SubscribePattern(plugin='q')]
+        assert cons.closed is None
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_broker_topology_advertises_session_events(make_broker):
+    """The broker advertises its own ``session_events`` under the reserved
+    key of its topology entry — with no hosted plugins too — and keeps the
+    key out of the snapshot (the gateway and host source)."""
+    for spec in ('', 'sysinfo'):
+        broker = make_broker(plugins=spec)
+        await broker.startup()
+        try:
+            ws1 = FakeWS()
+            await _register(broker, 'e1', ws1, plugins=[
+                {'name': 'rh', 'namespace': '/rh'}])
+            topo = [m for m in ws1.msgs() if m.kind == 'topology'][-1]
+            bplugins = topo.participants['broker'].plugins
+            caps = bplugins[protocol.BROKER_CAPS]
+            assert caps['session_events'] is True
+            # well-formed for older consumers, which list it as a plugin
+            assert caps['namespace'] == '/broker/_broker'
+            assert caps['enabled'] is False and caps['version']
+            assert 'ui_config' in caps and caps['ui_config'] is None
+            snap = broker.topology_snapshot()
+            assert protocol.BROKER_CAPS not in snap['broker']['plugins']
+            assert sorted(snap['broker']['plugins']) \
+                == ([] if not spec else ['sysinfo'])
+        finally:
+            await broker.shutdown()
+
+
+def test_session_patterns_indexed_per_stream(monkeypatch):
+    """A subscriber's session patterns are indexed by (endpoint, plugin,
+    session): an event checks the wildcard list plus its own stream's
+    patterns, not all N session patterns; matching is unchanged."""
+    from radical.orbit.broker_events import EventRouter
+
+    router = EventRouter({}, lambda *a: None, MagicMock(), 8, lambda: None)
+    router.add_endpoint('c')
+    n = 200
+    router.update_subscription('c', {'patterns': [
+        {'endpoint': 'ep', 'plugin': 'rh', 'session': 's%d' % i}
+        for i in range(n)] + [{'plugin': 'other'}]}, True)
+    rest, streams, pairs = router._index['c']
+    assert len(rest) == 1 and len(streams) == n
+    assert len(pairs[('ep', 'rh')]) == n
+
+    checked = []
+    real = EventRouter._matches
+
+    def _counting(patterns, *args):
+        checked.append(len(patterns))
+        return real(patterns, *args)
+    monkeypatch.setattr(EventRouter, '_matches', staticmethod(_counting))
+
+    def _delivered(src, plugin, session):
+        before = len(router._out['c'].buf)
+        router.ingest(src, {'kind': 'event', 'plugin': plugin, 'topic': 't',
+                            'session': session, 'data': {}})
+        return len(router._out['c'].buf) > before
+
+    assert not _delivered('ep', 'rh', 'unrelated')
+    assert sum(checked) <= 1                     # O(1), not O(n)
+    assert _delivered('ep', 'rh', 's7')
+    assert not _delivered('ep2', 'rh', 's7')     # stream includes endpoint
+    assert _delivered('ep', 'rh', None)          # session-less: matches
+    assert not _delivered('ep2', 'rh', None)
+    assert _delivered('ep', 'other', None)       # wildcard list still works
+
+    router.update_subscription('c', {'patterns': [
+        {'endpoint': 'ep', 'plugin': 'rh', 'session': 's7'}]}, False)
+    assert not _delivered('ep', 'rh', 's7')
+    assert len(router._index['c'][1]) == n - 1
+
+
+@pytest.mark.asyncio
+async def test_registered_reserved_plugin_name_dropped(make_broker):
+    """A participant registering a plugin under a reserved name ('_...')
+    does not get it into topology (it could pose as broker capabilities)."""
+    broker = make_broker()
+    await broker.startup()
+    try:
+        await _register(broker, 'e1', FakeWS(), plugins=[
+            {'name': '_broker', 'session_events': True},
+            {'name': 'rh', 'namespace': '/rh'}])
+        parts = broker._participants_for_topology()
+        assert list(parts['e1'].plugins) == ['rh']
+    finally:
+        await broker.shutdown()
+
+
+def test_empty_session_is_session_less_at_ingest():
+    """An empty session is normalised to none on ingest: it is numbered on
+    the global stream and routed as session-less."""
+    from radical.orbit.broker_events import EventRouter
+
+    router = EventRouter({}, lambda *a: None, MagicMock(), 8, lambda: None)
+    router.add_endpoint('c')
+    router.update_subscription('c', {'patterns': [
+        {'endpoint': 'ep', 'plugin': 'rh', 'session': 's'}]}, True)
+    raw = {'kind': 'event', 'plugin': 'rh', 'topic': 't', 'session': '',
+           'data': {}}
+    router.ingest('ep', raw)
+    assert raw['session'] is None and router._session_seq == {}
+    assert len(router._out['c'].buf) == 1        # passes as session-less
+
+
+def test_empty_session_in_pattern_is_none():
+    """An empty session in a subscribe pattern is no session (as on
+    events): the pattern is the plain one, and unsubscribing either form
+    removes it."""
+    from radical.orbit.broker_events import EventRouter
+
+    router = EventRouter({}, lambda *a: None, MagicMock(), 8, lambda: None)
+    router.add_endpoint('c')
+    router.update_subscription('c', {'patterns': [
+        {'endpoint': 'ep', 'plugin': 'rh', 'session': ''}]}, True)
+    assert router._subscriptions['c'] == [
+        protocol.SubscribePattern(endpoint='ep', plugin='rh')]
+    rest, streams, pairs = router._index['c']
+    assert len(rest) == 1 and not streams and not pairs
+    router.ingest('ep', {'kind': 'event', 'plugin': 'rh', 'topic': 't',
+                         'session': 'x', 'data': {}})
+    assert len(router._out['c'].buf) == 1        # plain: every session
+    router.update_subscription('c', {'patterns': [
+        {'endpoint': 'ep', 'plugin': 'rh'}]}, False)
+    assert router._subscriptions['c'] == []
 
 
 @pytest.mark.asyncio
@@ -660,6 +990,137 @@ async def test_reregister_cancels_grace(make_broker):
 
 
 # ---------------------------------------------------------------------------
+# Calls to a suspect endpoint: fast-fail 503 (nothing written, retry is safe)
+# ---------------------------------------------------------------------------
+
+async def _suspect_pair(broker):
+    """e1 (caller) and e2 (target); e2 drops its socket -> suspect."""
+    ws1, ws2 = FakeWS(), FakeWS()
+    await _register(broker, 'e1', ws1)
+    await _register(broker, 'e2', ws2)
+    key = protocol.parse_message(ws2.sent[0]).resume_key
+    await broker._on_socket_drop('e2', ws2, clean=False)
+    assert broker._liveness['e2'] == 'suspect'
+    ws1.sent.clear()
+    ws2.sent.clear()
+    return ws1, ws2, key
+
+
+@pytest.mark.asyncio
+async def test_forwarded_call_to_suspect_fast_fails_503(make_broker):
+    broker = make_broker()
+    await broker.startup()
+    try:
+        ws1, ws2, _key = await _suspect_pair(broker)
+
+        reqs = [protocol.make_request('e1', 'e2', 'POST', '/submit')
+                for _ in range(2)]
+        for req in reqs:
+            await broker._route_frame('e1', protocol.pack_message(req))
+        assert ws2.sent == []                       # nothing to the dead socket
+
+        got = {m.corr_id: m for m in ws1.msgs() if m.kind == 'response'}
+        assert set(got) == {r.corr_id for r in reqs}
+        for req in reqs:
+            resp = got[req.corr_id]
+            hdrs = dict(resp.headers)
+            assert resp.status == 503
+            assert hdrs.get('retry-after') == '1'
+            assert hdrs.get('content-type') == 'application/json'
+            assert 'retry' in json.loads(resp.body)['detail']
+            assert req.corr_id not in broker._calls
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_suspect_is_checked_before_the_call_cap(make_broker):
+    from radical.orbit.broker import _Call
+    broker = make_broker()
+    await broker.startup()
+    try:
+        ws1, _ws2, _key = await _suspect_pair(broker)
+        for i in range(broker._forwarded_call_cap):
+            broker._calls['fill-%d' % i] = _Call('e1', 'e2', None, 1e9)
+
+        req = protocol.make_request('e1', 'e2', 'GET', '/x')
+        await broker._route_frame('e1', protocol.pack_message(req))
+
+        resp   = [m for m in ws1.msgs() if m.kind == 'response'][-1]
+        detail = json.loads(resp.body)['detail']
+        assert resp.status == 503 and resp.corr_id == req.corr_id
+        assert 'disconnected' in detail and 'at cap' not in detail
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_broker_call_to_suspect_fast_fails_503(make_broker):
+    broker = make_broker()
+    await broker.startup()
+    try:
+        _ws1, ws2, _key = await _suspect_pair(broker)
+
+        out = await asyncio.wait_for(broker.caller.call('e2', 'GET', '/y'),
+                                     timeout=1.0)
+        hdrs = dict(out['headers'])
+        assert out['status'] == 503
+        assert hdrs.get('retry-after') == '1'
+        assert hdrs.get('content-type') == 'application/json'
+        assert 'retry' in json.loads(out['body'])['detail']
+        assert ws2.sent == []
+        assert not broker._calls
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_request_after_resume_is_delivered(make_broker):
+    broker = make_broker()
+    await broker.startup()
+    try:
+        ws1, _ws2, key = await _suspect_pair(broker)
+
+        ws3 = FakeWS()
+        ok, _ = await _register(broker, 'e2', ws3, resume_key=key)
+        assert ok is True
+        ws3.sent.clear()
+
+        req = protocol.make_request('e1', 'e2', 'GET', '/x')
+        await broker._route_frame('e1', protocol.pack_message(req))
+        assert [m.corr_id for m in ws3.msgs() if m.kind == 'request'] \
+            == [req.corr_id]
+        assert not [m for m in ws1.msgs() if m.kind == 'response']
+        assert req.corr_id in broker._calls
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_call_sent_before_the_drop_survives_resume(make_broker):
+    """A call delivered before the drop may still be answered by the resumed
+    endpoint: the resume leaves it pending under its normal deadline."""
+    broker = make_broker()
+    await broker.startup()
+    try:
+        ws1, ws2 = FakeWS(), FakeWS()
+        await _register(broker, 'e1', ws1)
+        await _register(broker, 'e2', ws2)
+        key = protocol.parse_message(ws2.sent[0]).resume_key
+
+        req = protocol.make_request('e1', 'e2', 'GET', '/x')
+        await broker._route_frame('e1', protocol.pack_message(req))
+        await broker._on_socket_drop('e2', ws2, clean=False)
+        ws1.sent.clear()
+
+        await _register(broker, 'e2', FakeWS(), resume_key=key)
+        assert req.corr_id in broker._calls
+        assert not [m for m in ws1.msgs() if m.kind == 'response']
+    finally:
+        await broker.shutdown()
+
+
+# ---------------------------------------------------------------------------
 # Call reaper: unanswered forwarded calls are bounded
 # ---------------------------------------------------------------------------
 
@@ -725,6 +1186,52 @@ async def test_control_disconnect_removes_target(make_broker):
                                             'data': {'name': 'e1'}})
         await asyncio.sleep(0)
         assert 'e1' not in broker.registry
+        assert ws1.closed == 1000
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_broker_caller_connected_and_disconnect(make_broker):
+    # the broker seam broker-hosted psij uses to stop an endpoint it launched
+    broker = make_broker()
+    await broker.startup()
+    try:
+        ws1 = FakeWS()
+        await _register(broker, 'e1', ws1)
+        assert broker.caller.connected('e1') is True
+        assert broker.caller.connected('nope') is False
+        await asyncio.wrap_future(broker.caller.disconnect_threadsafe('e1'))
+        assert 'e1' not in broker.registry
+        assert broker.caller.connected('e1') is False
+        assert any(protocol.parse_message(f).kind == 'control'
+                   for f in ws1.sent)
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_runtime_disconnect_endpoint_frame(make_broker):
+    # EndpointRuntime.disconnect_endpoint (plugin_psij's graceful cancel)
+    # sends the very control the broker acts on: target removed + terminated
+    from radical.orbit.runtime import EndpointRuntime
+    rt   = EndpointRuntime(broker_url='http://localhost:1', token=None)
+    sent = []
+    rt._enqueue = lambda data, kind: sent.append((data, kind)) or True
+    assert rt.disconnect_endpoint('e1') is True
+    assert sent[0][1] == 'control'
+
+    broker = make_broker()
+    await broker.startup()
+    try:
+        ws1, ws2 = FakeWS(), FakeWS()
+        await _register(broker, 'e1', ws1)
+        await _register(broker, 'e2', ws2)
+        await broker._route_frame('e2', sent[0][0])
+        await asyncio.sleep(0)
+        assert 'e1' not in broker.registry
+        assert any(protocol.parse_message(f).kind == 'control'
+                   for f in ws1.sent)
         assert ws1.closed == 1000
     finally:
         await broker.shutdown()
@@ -963,7 +1470,7 @@ def test_broker_startup_banner_token_file():
     from radical.orbit        import utils
     from radical.orbit.broker import Broker
     forms = ['https://host.example.org:8000', 'https://10.0.0.5:8000']
-    text  = Broker._startup_banner(forms, str(utils.CERT_FILE), 'file', True)
+    text  = Broker._startup_banner(forms, str(utils.cert_file()), 'file', True)
     # copy-paste help exports the env var with the canonical (first) form
     assert 'export RADICAL_ORBIT_BROKER_URL=https://host.example.org:8000' \
            in text
@@ -989,13 +1496,13 @@ def test_broker_ctor_requires_token_when_auth_on(make_broker, monkeypatch):
     with pytest.raises(ValueError, match='ingress auth token required') as ei:
         make_broker(auth=True)
     assert 'token_urlsafe' in str(ei.value)          # carries TOKEN_RECIPE
-    assert not utils.TOKEN_FILE.exists()             # no write-on-start
+    assert not utils.token_file().exists()             # no write-on-start
 
 
 def test_broker_startup_banner_no_auth():
     from radical.orbit        import utils
     from radical.orbit.broker import Broker
-    text = Broker._startup_banner(['https://h:8000'], str(utils.CERT_FILE),
+    text = Broker._startup_banner(['https://h:8000'], str(utils.cert_file()),
                                   'disabled', False)
     assert 'DISABLED' in text
     # client and endpoint collapse to one cert-only section
@@ -1009,7 +1516,7 @@ def test_broker_startup_banner_env_token():
     # carries an export placeholder, and no scp line mentions the token.
     from radical.orbit        import utils
     from radical.orbit.broker import Broker
-    text = Broker._startup_banner(['https://h:8000'], str(utils.CERT_FILE),
+    text = Broker._startup_banner(['https://h:8000'], str(utils.cert_file()),
                                   'env', True)
     assert 'export RADICAL_ORBIT_BROKER_TOKEN=' in text
     assert '{broker_cert.pem,broker.token}' not in text
@@ -1031,6 +1538,316 @@ def test_broker_startup_banner_empty_forms_no_crash():
     # bootstrap against — status lines only.
     from radical.orbit        import utils
     from radical.orbit.broker import Broker
-    text = Broker._startup_banner([], str(utils.CERT_FILE), 'file', True)
+    text = Broker._startup_banner([], str(utils.cert_file()), 'file', True)
     assert 'On Client' not in text
     assert 'listening' not in text
+
+
+@pytest.mark.asyncio
+async def test_dispatch_to_host_oversized_response_is_500(make_broker,
+                                                          monkeypatch):
+    """A hosted plugin's over-cap response reaches the caller as a 500 for
+    the same ``corr_id`` instead of being lost in the routing loop."""
+    broker = make_broker(frame_cap=4096)
+
+    async def _big(method, path, headers=None, body=b''):
+        return {'status': 200, 'headers': {}, 'body': b'x' * 8192}
+
+    monkeypatch.setattr(broker, 'call_host', _big)
+    ws = FakeWS()
+    broker.registry['e1'] = ws
+    try:
+        await broker._dispatch_to_host(
+            'e1', {'method': 'GET', 'path': '/broker/x', 'corr_id': 'c9'})
+    finally:
+        broker.registry.pop('e1', None)
+    msg = protocol.parse_message(ws.sent[0], cap=4096)
+    assert (msg.status, msg.corr_id, msg.dst) == (500, 'c9', 'e1')
+
+
+@pytest.mark.asyncio
+async def test_broker_call_oversized_request_is_413(make_broker):
+    """``_broker_call`` answers an over-cap request with the gateway's 413
+    shape at once: nothing is sent, no in-flight entry is left."""
+    import json as _json
+    broker = make_broker(frame_cap=4096)
+    await broker.startup()
+    try:
+        ws = FakeWS()
+        broker.registry['e2'] = ws
+        resp = await broker.caller.call('e2', 'POST', '/p', body=b'x' * 8192,
+                                        timeout=5.0)
+        assert resp['status'] == 413
+        body = _json.loads(resp['body'])
+        assert body['status_code'] == 413
+        assert 'too large' in body['detail']
+        assert ws.sent == [] and broker._calls == {}
+    finally:
+        broker.registry.pop('e2', None)
+        await broker.shutdown()
+
+
+# ---------------------------------------------------------------------------
+# Broker capacity: coalesced topology broadcasts, the keepalive deadline
+# ---------------------------------------------------------------------------
+
+def _topologies(ws):
+    return [m for m in ws.msgs() if m.kind == 'topology']
+
+
+def _count_broadcasts(broker):
+    sent = []
+    orig = broker._broadcast_topology
+
+    async def counted():
+        sent.append(sorted(broker.registry))
+        await orig()
+    broker._broadcast_topology = counted
+    return sent
+
+
+@pytest.mark.asyncio
+async def test_burst_of_registrations_shares_broadcasts(make_broker):
+    broker = make_broker()
+    broker._topo_window = 1.0
+    await broker.startup()
+    try:
+        sent = _count_broadcasts(broker)
+        socks = {f'e{i}': FakeWS() for i in range(10)}
+        for name, ws in socks.items():
+            ok, _ = await _register(broker, name, ws)
+            assert ok is True
+        await _until(lambda: broker._topo_task is None)
+        # 10 changes within one window: the first broadcast at once, the
+        # rest in one trailing broadcast
+        assert 1 <= len(sent) <= 2
+        assert sent[-1] == sorted(socks)
+        for name, ws in socks.items():
+            assert set(socks) <= set(_topologies(ws)[-1].participants), name
+        assert broker._topo_task is None
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_change_after_a_quiet_window_is_broadcast_at_once(make_broker):
+    broker = make_broker()
+    broker._topo_window = 0.3
+    await broker.startup()
+    try:
+        ws0, ws1 = FakeWS(), FakeWS()
+        await _register(broker, 'e0', ws0)
+        await asyncio.sleep(0.5)                # a quiet window
+        await _register(broker, 'e1', ws1)
+        await asyncio.sleep(0.02)               # far less than the window
+        assert 'e1' in _topologies(ws0)[-1].participants
+        assert len(_topologies(ws1)) == 1
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_zero_window_sends_each_spaced_change(make_broker):
+    broker = make_broker()
+    broker._topo_window = 0
+    await broker.startup()
+    try:
+        ws0 = FakeWS()
+        await _register(broker, 'e0', ws0)
+        for i in range(1, 4):
+            await asyncio.sleep(0.02)
+            await _register(broker, f'e{i}', FakeWS())
+        await asyncio.sleep(0.02)
+        assert len(_topologies(ws0)) == 4
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_leaves_no_pending_topology_broadcast(make_broker):
+    broker = make_broker()
+    broker._topo_window = 5.0
+    await broker.startup()
+    await _register(broker, 'e0', FakeWS())
+    await asyncio.sleep(0.02)                   # the first one went out
+    await _register(broker, 'e1', FakeWS())
+    task = broker._topo_task
+    assert task is not None and not task.done()
+    await broker.shutdown()
+    await asyncio.sleep(0)
+    assert task.cancelled()
+    assert broker._topo_task is None
+    await broker._request_topology()            # e.g. a drop during shutdown
+    assert broker._topo_task is None
+
+
+@pytest.mark.asyncio
+async def test_a_loss_is_not_coalesced_away_by_a_fresh_reregistration(
+        make_broker):
+    """A removal and a fresh registration under the same name in one window:
+    consumers that infer a loss from absence (runtimes, the dispatcher's
+    pilot liveness via the host delivery) must still see it gone."""
+    broker = make_broker()
+    broker._topo_window = 0.5
+    await broker.startup()
+    try:
+        watcher, x1, x2 = FakeWS(), FakeWS(), FakeWS()
+        await _register(broker, 'w', watcher)
+        await _register(broker, 'x', x1)        # in w's window: trailing
+        await _until(lambda: broker._topo_task is None)
+        await broker._on_socket_drop('x', x1, clean=True)   # pending again
+        await _register(broker, 'x', x2)        # a new process, same name
+        await _until(lambda: broker._topo_task is None)
+        seen = [('x' in t.participants) for t in _topologies(watcher)]
+        first = seen.index(True)                # x present ...
+        gone = seen.index(False, first)         # ... then gone ...
+        assert True in seen[gone:]              # ... then present again
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.parametrize('bad', [None, -1, 'soon', True, float('nan')])
+def test_topology_coalesce_is_validated(self_signed, tmp_path, monkeypatch,
+                                        bad):
+    from radical.orbit import utils
+    from radical.orbit.broker import Broker, BrokerTuning
+    monkeypatch.setattr(utils, 'TOKEN_FILE', tmp_path / 'broker.token')
+    cert, key = self_signed
+    with pytest.raises(ValueError, match='topology_coalesce'):
+        Broker(cert=str(cert), key=str(key), auth=False,
+               tuning=BrokerTuning(topology_coalesce=bad))
+
+
+async def _until(cond, timeout=5.0):
+    """Wait until *cond* holds (no fixed budget a slow runner can miss)."""
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not cond():
+        assert asyncio.get_running_loop().time() < deadline, 'never held'
+        await asyncio.sleep(0.01)
+
+
+def test_ping_timeout_defaults_to_three_seconds(make_broker, self_signed,
+                                               monkeypatch):
+    cert = str(self_signed[0])
+    from radical.orbit import utils
+    from radical.orbit.runtime import EndpointRuntime
+    monkeypatch.delenv(utils.ENV_PING_TIMEOUT, raising=False)
+    assert make_broker(ping_timeout=None)._ping_timeout == 3.0
+    assert EndpointRuntime(broker_url='https://127.0.0.1:1',
+                           cert=cert)._ping_timeout == 3.0
+
+
+def test_ping_timeout_env_reaches_broker_and_runtime(make_broker, self_signed,
+                                                     monkeypatch):
+    cert = str(self_signed[0])
+    from radical.orbit import utils
+    from radical.orbit.runtime import EndpointRuntime
+    monkeypatch.setenv(utils.ENV_PING_TIMEOUT, '20')
+    assert make_broker(ping_timeout=None)._ping_timeout == 20.0
+    assert EndpointRuntime(broker_url='https://127.0.0.1:1',
+                           cert=cert)._ping_timeout == 20.0
+    # an explicit setting wins over the variable; 0 disables the deadline
+    assert make_broker(ping_timeout=0.5)._ping_timeout == 0.5
+    assert make_broker(ping_timeout=0)._ping_timeout is None
+    assert EndpointRuntime(broker_url='https://127.0.0.1:1', cert=cert,
+                           ping_timeout=0.5)._ping_timeout == 0.5
+    assert EndpointRuntime(broker_url='https://127.0.0.1:1', cert=cert,
+                           ping_timeout=0)._ping_timeout is None
+    monkeypatch.setenv(utils.ENV_PING_TIMEOUT, '0')
+    assert make_broker(ping_timeout=None)._ping_timeout is None
+
+
+@pytest.mark.parametrize('raw', ['-1', 'soon', 'nan', 'inf'])
+def test_ping_timeout_env_rejects_bad_values(make_broker, monkeypatch, raw):
+    from radical.orbit import utils
+    monkeypatch.setenv(utils.ENV_PING_TIMEOUT, raw)
+    with pytest.raises(ValueError, match='RADICAL_ORBIT_PING_TIMEOUT'):
+        make_broker(ping_timeout=None)
+
+
+class SlowWS(FakeWS):
+    """A socket whose sends take time, as a busy participant's do."""
+
+    inflight = 0
+    peak = 0
+
+    async def send_bytes(self, data: bytes) -> None:
+        SlowWS.inflight += 1
+        SlowWS.peak = max(SlowWS.peak, SlowWS.inflight)
+        try:
+            await asyncio.sleep(0.02)
+            self.sent.append(data)
+        finally:
+            SlowWS.inflight -= 1
+
+
+@pytest.mark.asyncio
+async def test_changes_during_a_broadcast_wait_for_it(make_broker):
+    """One broadcast in flight at a time: changes made while one is being
+    sent share the next one (the suspect/drop storm of a stalled broker)."""
+    broker = make_broker()
+    broker._topo_window = 0.05
+    await broker.startup()
+    try:
+        socks = [SlowWS() for _ in range(5)]
+        for i, ws in enumerate(socks):
+            ok, _ = await _register(broker, f'e{i}', ws)
+            assert ok is True
+        await asyncio.sleep(0.5)               # registrations' broadcasts done
+        SlowWS.peak = 0
+        sent = _count_broadcasts(broker)
+        for _ in range(20):                    # a burst of liveness changes
+            await broker._request_topology()
+            await asyncio.sleep(0.005)
+        await _until(lambda: broker._topo_task is None)
+        # each broadcast takes about 0.1 s: far fewer broadcasts than
+        # changes, and never two at once
+        assert 1 <= len(sent) <= 10
+        assert SlowWS.peak == 1
+    finally:
+        await broker.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_delivers_no_lost_to_hosted_plugins(make_broker):
+    '''Shutdown closes each socket cleanly (1001), and the clean-close path
+    removes the participant and broadcasts; hosted plugins must not see
+    those children as ``lost`` (the dispatcher would fail its pilots).'''
+    broker = make_broker()
+    await broker.startup()
+    seen = []
+
+    class _Host:
+        # recorded when the delivery is built, not when the host loop runs
+        # it: shutdown stops that loop right after, so a run may never come
+        def on_topology_change(self, participants):
+            seen.append({n: (i or {}).get('liveness')
+                         for n, i in participants.items()})
+            return asyncio.sleep(0)
+
+        def get_topology_info(self):
+            return {'plugins': {}}
+
+        def __getattr__(self, name):            # anything else: a no-op
+            return lambda *a, **kw: None
+
+    class _DroppingWS(FakeWS):
+        async def close(self, code: int = 1000) -> None:
+            self.closed = code
+            await broker._on_socket_drop('e1', self, clean=True)
+
+    real_host = broker._plugin_host
+    broker._plugin_host = _Host()
+    try:
+        ws = _DroppingWS()
+        await _register(broker, 'e1', ws)
+        broker._deliver_topology_to_host()             # e1 now 'present'
+        await asyncio.sleep(0.05)
+        assert seen and seen[-1].get('e1') == 'present'
+        seen.clear()
+        await broker.shutdown()
+        await asyncio.sleep(0.05)
+        assert ws.closed == 1001
+        assert not any(v.get('e1') == 'lost' for v in seen), seen
+    finally:
+        broker._plugin_host = real_host

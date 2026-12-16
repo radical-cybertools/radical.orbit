@@ -10,8 +10,10 @@ No test sleeps for more than ~2.5 s; liveness/backoff knobs are injected tiny.
 """
 
 import asyncio
+import logging
 import subprocess
 import threading
+from collections import Counter
 import time
 
 import pytest
@@ -85,6 +87,8 @@ class _EchoPlugin(Plugin):
         self.add_route_get('notify',      self._notify)
         self.add_route_get('slow/{ms}',   self._slow)
         self.add_route_get('block/{ms}',  self._block)
+        self.add_route_get('busy',        self._busy)
+        self.add_route_get('big/{n}',     self._big)
 
     async def _ping(self, request):
         return {'pong': True}
@@ -103,6 +107,15 @@ class _EchoPlugin(Plugin):
         # loop — so admission of further requests still runs (503 fast-fail).
         await asyncio.sleep(int(request.path_params['ms']) / 1000.0)
         return {'slow': True}
+
+    async def _busy(self, request):
+        from fastapi import HTTPException
+        raise HTTPException(status_code=429, detail='slow down',
+                            headers={'Retry-After' : '7',
+                                     'Content-Type': 'text/plain'})
+
+    async def _big(self, request):
+        return {'big': 'x' * int(request.path_params['n'])}
 
     async def _block(self, request):
         # A synchronous sleep pins the WORK loop — the transport thread must
@@ -139,7 +152,8 @@ class _RunningBroker:
         config = uvicorn.Config(
             broker.app, host='127.0.0.1', port=0, log_level='error',
             ws_ping_interval=ws_ping_interval,
-            ws_ping_timeout=ws_ping_timeout)
+            ws_ping_timeout=ws_ping_timeout,
+            ws_per_message_deflate=broker._ws_compression)
         self._server = uvicorn.Server(config)
         self._thread = threading.Thread(target=self._server.run, daemon=True)
 
@@ -327,6 +341,35 @@ def test_serve_and_call_plugin_end_to_end(harness):
 
 
 # ---------------------------------------------------------------------------
+# permessage-deflate is negotiated per connection: mixed settings interoperate
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('broker_mode, client_mode, expect', [
+    ('off', 'off',  False), ('on', 'off',  False), ('off', 'on', False),
+    ('on',  'on',   True),  ('on', 'auto', False),       # auto on localhost
+    ('off', 'auto', False)])
+def test_ws_compression_interop(harness, monkeypatch,
+                                broker_mode, client_mode, expect):
+    monkeypatch.delenv('RADICAL_ORBIT_WS_COMPRESSION',        raising=False)
+    monkeypatch.delenv('RADICAL_ORBIT_WS_COMPRESSION_RTT_MS', raising=False)
+    make_broker, make_runtime = harness
+    srv = make_broker(ws_compression=broker_mode)
+
+    a = make_runtime(srv.url, name='epA', plugins=['echo_rt'],
+                     ws_compression=client_mode)
+    b = make_runtime(srv.url, name='epB', ws_compression=client_mode)
+    assert a.wait_registered(timeout=5.0)
+    assert _wait_topology(b, 'epA', 'echo_rt', timeout=5.0)
+    assert b.get_plugin('epA', 'echo_rt').echo('x' * 4096) == \
+        {'echo': 'x' * 4096}
+
+    # Deflate is in effect only when the runtime offers it and the broker
+    # accepts it.
+    negotiated = [e.name for e in b._ws.protocol.extensions]
+    assert negotiated == (['permessage-deflate'] if expect else [])
+
+
+# ---------------------------------------------------------------------------
 # pending-table timeout (and no leak: a later call still works)
 # ---------------------------------------------------------------------------
 
@@ -371,6 +414,23 @@ def test_503_fast_fail_at_concurrency_cap(harness):
     assert resp.status_code == 503
     assert 'retry-after' in {k.lower(): v for k, v in resp.headers.items()}
     t.join(timeout=5.0)
+
+
+def test_served_handler_exception_headers_forwarded(harness):
+    """An HTTPException's headers (e.g. Retry-After) reach the caller."""
+    make_broker, make_runtime = harness
+    srv = make_broker()
+    make_runtime(srv.url, name='epA', plugins=['echo_rt'])
+    b = make_runtime(srv.url, name='epB')
+    assert _wait_topology(b, 'epA', 'echo_rt', timeout=5.0)
+
+    resp = b.call('epA', 'GET', '/echo_rt/busy', timeout=3.0)
+    assert resp.status_code == 429
+    assert resp.headers.get('retry-after') == '7'
+    # the body is the runtime's JSON error, whatever the handler claimed
+    ctypes = [v for k, v in resp.headers.items() if k.lower() == 'content-type']
+    assert ctypes == ['application/json']
+    assert resp.json()
 
 
 # ---------------------------------------------------------------------------
@@ -490,10 +550,10 @@ def test_owner_channel_broker_stamped_not_spoofable(harness):
 
 # ---------------------------------------------------------------------------
 # runtime wires on_topology_change to served plugins incl. synthesized 'lost';
-# an owner-bound ephemeral session is reclaimed after the drain
+# the session survives its owner's loss (clients may reconnect later)
 # ---------------------------------------------------------------------------
 
-def test_served_plugin_observes_lost_and_reclaims(harness):
+def test_served_plugin_observes_lost_and_keeps_session(harness):
     make_broker, make_runtime = harness
     # Aggressive broker keepalive + tiny grace so a hard-dropped consumer
     # reaches suspect then lost within the test window.
@@ -506,7 +566,6 @@ def test_served_plugin_observes_lost_and_reclaims(harness):
     assert _wait_topology(b, 'epA', 'liveness_rt', timeout=5.0)
 
     plugin = a._plugins['liveness_rt']
-    plugin.reclaim_drain = 0.2
 
     # B registers an owner-bound ephemeral session on epA's plugin.
     resp = b.call('epA', 'POST', '/liveness_rt/register_session', body=b'{}')
@@ -531,8 +590,9 @@ def test_served_plugin_observes_lost_and_reclaims(harness):
     assert _wait(lambda: ('epB', 'suspect') in plugin.observed, timeout=5.0)
     assert _wait(lambda: ('epB', 'lost')    in plugin.observed, timeout=5.0)
 
-    # The owner-bound ephemeral session is reclaimed after the drain.
-    assert _wait(lambda: sid not in plugin._sessions, timeout=5.0)
+    # Owner loss does not end the session: a client may reconnect later.
+    time.sleep(0.5)
+    assert sid in plugin._sessions
 
 
 # ---------------------------------------------------------------------------
@@ -718,6 +778,464 @@ def test_send_notification_sync_from_plain_thread(harness):
     assert data == {'via': 'thread'}
 
 
+def test_send_notification_sets_event_session():
+    """A session notification reaches the wire as an event with that
+    session; a plugin-level one stays session-less, called as before."""
+    from unittest.mock import MagicMock
+    from fastapi import FastAPI
+    from radical.orbit.runtime import EndpointRuntime
+
+    rt = EndpointRuntime.__new__(EndpointRuntime)
+    rt._name = 'epA'
+    rt._emit = MagicMock()
+    rt.send_notification('echo_rt', 'demo', {'k': 1}, session='sid.1')
+    rt.send_notification('echo_rt', 'demo', {'k': 2})
+    evs = [c.args[0] for c in rt._emit.call_args_list]
+    assert [(e.plugin, e.session, e.data) for e in evs] \
+        == [('echo_rt', 'sid.1', {'k': 1}), ('echo_rt', None, {'k': 2})]
+
+    # Plugin.send_notification: the session keyword only when set
+    app = FastAPI()
+    app.state.endpoint_service = MagicMock(spec=['send_notification'])
+    app.state.endpoint_service.send_notification.return_value = None
+    plugin = _EchoPlugin(app)
+    asyncio.run(plugin.send_notification('demo', {'k': 1}, session='s'))
+    asyncio.run(plugin.send_notification('demo', {'k': 2}))
+    calls = app.state.endpoint_service.send_notification.call_args_list
+    assert [(c.args, c.kwargs) for c in calls] == [
+        (('echo_rt', 'demo', {'k': 1}), {'session': 's'}),
+        (('echo_rt', 'demo', {'k': 2}), {})]
+
+
+def _bare_runtime(maxlen=1024):
+    """A runtime with a callback registry and a real (unstarted) dispatcher
+    queue, but no transport: what _on_event / register_callback touch."""
+    from unittest.mock import MagicMock
+    from radical.orbit.runtime import EndpointRuntime
+    from radical.orbit.runtime_support import CallbackDispatcher
+
+    rt = EndpointRuntime.__new__(EndpointRuntime)
+    rt._name      = 'consumer'
+    rt._callbacks = {}
+    rt._cb_lock   = threading.Lock()
+    rt._broker_routes   = False
+    rt._wire_count     = Counter()
+    rt._held           = Counter()
+    rt._subs_live      = True
+    rt._emit      = MagicMock()
+    rt._cb        = CallbackDispatcher(maxlen=maxlen)
+    return rt
+
+
+def _ev(session, topic='t', src='ep', plugin='rh', seq=0):
+    from radical.orbit import protocol
+    return protocol.Event(src=src, plugin=plugin, topic=topic,
+                          session=session, seq=seq, ts=0.0, data={})
+
+
+def test_session_callback_local_routing():
+    """A session callback never gets another session's event — it is dropped
+    before the callback queue — but still gets session-less events (older
+    endpoints).  The broker pattern carries no session (wire unchanged)."""
+    rt = _bare_runtime()
+    cb = lambda *a: None                              # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', topic='t',
+                         callback=cb, session='sid-a')
+    sub = rt._emit.call_args.args[0]
+    assert [p.model_dump() for p in sub.patterns] \
+        == [{'endpoint': 'ep', 'plugin': 'rh', 'topic': 't'}]
+
+    for _ in range(5):
+        rt._on_event(_ev('sid-b'))                    # foreign: not queued
+    assert rt._cb._q.qsize() == 0 and rt._cb.dropped == 0
+    rt._on_event(_ev('sid-a'))
+    rt._on_event(_ev(None))                           # older endpoint
+    assert rt._cb._q.qsize() == 2
+
+    # an unscoped registration of the same pattern still gets them all
+    other = lambda *a: None                           # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', topic='t',
+                         callback=other)
+    rt._on_event(_ev('sid-b'))
+    assert [rt._cb._q.get_nowait()[0] for _ in range(3)] == [cb, cb, other]
+
+
+def test_session_callback_unregister():
+    """With *session*, unregister removes that session's registrations
+    (``None``: the unscoped ones); without it, all of the callback's (by
+    equality, so a bound method unregisters).  The unsubscribe goes out
+    only when the call removed one and none is left on the pattern."""
+    rt = _bare_runtime()
+    cb = lambda *a: None                              # noqa: E731
+    for sid in ('sid-a', 'sid-b', None):
+        rt.register_callback(endpoint_id='ep', plugin_name='rh',
+                             callback=cb, session=sid)
+    rt.unregister_callback(endpoint_id='ep', plugin_name='rh',
+                           callback=cb, session='sid-a')
+    rt.unregister_callback(endpoint_id='ep', plugin_name='rh',
+                           callback=cb, session=None)
+    assert rt._callbacks[('ep', 'rh', None)] == [(cb, False, 'sid-b')]
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                         session='sid-c')
+    kinds = [type(c.args[0]).__name__ for c in rt._emit.call_args_list]
+    assert kinds.count('Unsubscribe') == 0     # others still listen
+    rt.unregister_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                           session='nope')     # removes nothing
+    rt.unregister_callback(endpoint_id='ep', plugin_name='rh', callback=cb)
+    assert ('ep', 'rh', None) not in rt._callbacks
+    kinds = [type(c.args[0]).__name__ for c in rt._emit.call_args_list]
+    # counted per wire pattern: one subscribe (first), one unsubscribe (last)
+    assert (kinds.count('Subscribe'), kinds.count('Unsubscribe')) == (1, 1)
+
+    class _C:
+        def on(self, *a):
+            pass
+    c = _C()
+    rt.register_callback(endpoint_id='ep', callback=c.on, session='s')
+    rt.unregister_callback(endpoint_id='ep', callback=c.on, session='s')
+    assert ('ep', None, None) not in rt._callbacks
+
+
+def test_rescope_callback_is_atomic():
+    """A registration moves to a new session in one step: an event of the
+    new session is queued once, one of the old not at all; the wire is not
+    touched."""
+    rt = _bare_runtime()
+    cb = lambda *a: None                              # noqa: E731
+    rt.register_callback(endpoint_id='ep', callback=cb, with_meta=True,
+                         session='old')
+    assert rt.rescope_callback(endpoint_id='ep', callback=cb,
+                               session='old', new_session='new')
+    assert rt._callbacks[('ep', None, None)] == [(cb, True, 'new')]
+    assert len(rt._emit.call_args_list) == 1
+    for sid in ('old', 'new'):
+        rt._on_event(_ev(sid))
+    assert rt._cb._q.qsize() == 1
+    assert not rt.rescope_callback(endpoint_id='ep', callback=cb,
+                                   session='old', new_session='x')
+
+
+def _topo_msg(broker_caps=True):
+    """A topology frame: endpoint 'ep' serving 'rh', the broker hosting
+    'sysinfo' and advertising ``session_events`` under the reserved key (or
+    not)."""
+    from radical.orbit import protocol
+
+    bplugins = {'sysinfo': {'namespace': '/sysinfo'}}
+    if broker_caps:
+        bplugins[protocol.BROKER_CAPS] = protocol.broker_caps_entry()
+    return protocol.Topology(src='broker', participants={
+        'broker': protocol.ParticipantInfo(
+            role='broker', plugins=bplugins, liveness='present'),
+        'ep': protocol.ParticipantInfo(
+            role='endpoint', plugins={'rh': {'namespace': '/rh'}},
+            liveness='present')})
+
+
+def _topo_runtime():
+    rt = _bare_runtime()
+    rt._topology           = {}
+    rt._topology_callbacks = []
+    rt._plugins            = {}
+    rt._topology_ready     = threading.Event()
+    rt._conn_gen           = 0
+    return rt
+
+
+def _emitted(rt):
+    """[(kind, [pattern dicts as on the wire])] emitted so far; reset."""
+    out = [(m.kind, [p.model_dump() for p in m.patterns])
+           for m in (c.args[0] for c in rt._emit.call_args_list)]
+    rt._emit.reset_mock()
+    return out
+
+
+_PLAIN = {'endpoint': 'ep', 'plugin': 'rh', 'topic': None}
+_SID_A = dict(_PLAIN, session='sid-a')
+
+
+@pytest.mark.parametrize('broker_caps, routed', [
+    (True,  True),
+    (False, False)])
+def test_session_subscription_needs_broker_capability(broker_caps, routed):
+    """A session callback subscribes with a session pattern only when the
+    broker advertises ``session_events`` (an older broker: the v1 pattern,
+    local filtering as in phase A).  Unregister withdraws the same form."""
+    rt = _topo_runtime()
+    rt._on_topology(_topo_msg(broker_caps))
+    cb = lambda *a: None                              # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                         session='sid-a')
+    rt.unregister_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                           session='sid-a')
+    pat = _SID_A if routed else _PLAIN
+    assert _emitted(rt) == [('subscribe', [pat]), ('unsubscribe', [pat])]
+
+
+def test_session_subscription_wildcards_stay_local():
+    """No session pattern without a concrete endpoint and plugin (a sid alone
+    names no stream), and none for a session-less callback."""
+    rt = _topo_runtime()
+    rt._on_topology(_topo_msg())
+    cb = lambda *a: None                              # noqa: E731
+    rt.register_callback(plugin_name='rh', callback=cb, session='sid-a')
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb)
+    assert _emitted(rt) == [
+        ('subscribe', [{'endpoint': None, 'plugin': 'rh', 'topic': None}]),
+        ('subscribe', [_PLAIN])]
+
+
+def test_session_subscription_follows_topology_and_resync():
+    """The broker capability appearing re-scopes registered session
+    callbacks:
+    each new wire pattern is subscribed once, each one no registration uses
+    any more unsubscribed once; one still shared stays.  A reconnect (fresh
+    or resumed: the broker clears either way) resyncs the v1 forms and the
+    next topology re-scopes."""
+    rt = _topo_runtime()
+    rt._on_topology(_topo_msg(broker_caps=False))     # old broker
+    a1, a2, other = [(lambda *a: None) for _ in range(3)]
+    for cb in (a1, a2):                               # two share sid-a
+        rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                             session='sid-a')
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=other)
+    assert _emitted(rt) == [('subscribe', [_PLAIN])]  # refcounted
+
+    rt._on_topology(_topo_msg())                      # broker upgraded
+    assert _emitted(rt) == [('subscribe', [_SID_A])]  # _PLAIN still used
+    rt._on_topology(_topo_msg())                      # unchanged: quiet
+    assert _emitted(rt) == []
+
+    rt.unregister_callback(endpoint_id='ep', plugin_name='rh', callback=other)
+    rt.unregister_callback(endpoint_id='ep', plugin_name='rh', callback=a1,
+                           session='sid-a')
+    assert _emitted(rt) == [('unsubscribe', [_PLAIN])]
+
+    rt._resync_subscriptions()                        # reconnect
+    assert _emitted(rt) == [('subscribe', [_PLAIN])]
+    rt._on_topology(_topo_msg())
+    assert _emitted(rt) == [('subscribe', [_SID_A]),
+                            ('unsubscribe', [_PLAIN])]
+
+    rt._on_topology(_topo_msg(broker_caps=False))     # broker downgraded
+    assert _emitted(rt) == [('subscribe', [_PLAIN]),
+                            ('unsubscribe', [_SID_A])]
+    rt.unregister_callback(endpoint_id='ep', plugin_name='rh', callback=a2,
+                           session='sid-a')
+    assert _emitted(rt) == [('unsubscribe', [_PLAIN])]
+    assert rt._callbacks == {}
+
+
+def test_session_callback_gets_session_less_events():
+    """A session callback gets session-less events (plugin-level
+    notifications), routed at the broker or not."""
+    for broker_caps in (True, False):
+        rt = _topo_runtime()
+        rt._on_topology(_topo_msg(broker_caps=broker_caps))
+        cb, other = (lambda *a: None), (lambda *a: None)  # noqa: E731
+        rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                             session='sid-a')
+        rt.register_callback(endpoint_id='ep', plugin_name='rh',
+                             callback=other)
+        rt._on_event(_ev(None))
+        rt._on_event(_ev('sid-b'))
+        assert [rt._cb._q.get_nowait()[0] for _ in range(3)] \
+            == [cb, other, other]
+        assert rt._cb._q.qsize() == 0
+
+
+def test_session_less_event_passes_session_pattern():
+    """With broker routing on, a session pattern narrows session-stamped
+    events only: a plugin-level (session-less) notification still passes
+    the broker, and the runtime hands it to the session callback."""
+    from unittest.mock import MagicMock
+    from radical.orbit import protocol
+    from radical.orbit.broker_events import EventRouter
+
+    rt = _topo_runtime()
+    rt._on_topology(_topo_msg())
+    router = EventRouter({}, lambda *a: None, MagicMock(), 8, lambda: None)
+    router.add_endpoint('consumer')
+    cb = lambda *a: None                              # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                         session='sid-a')
+    for kind, pats in _emitted(rt):
+        router.update_subscription('consumer', {'patterns': pats},
+                                   kind == 'subscribe')
+    assert router._subscriptions['consumer'] == [
+        protocol.SubscribePattern(**_SID_A)]
+    for sid in (None, 'sid-b', 'sid-a'):
+        router.ingest('ep', {'kind': 'event', 'plugin': 'rh', 'topic': 't',
+                             'version': protocol.PROTOCOL_VERSION,
+                             'session': sid, 'data': {}})
+    got = [protocol.parse_message(d) for d in router._out['consumer'].buf]
+    assert [e.session for e in got] == [None, 'sid-a']
+    for ev in got:
+        rt._on_event(ev)
+    assert rt._cb._q.qsize() == 2
+
+
+def test_capability_downgrade_drops_nothing():
+    """When the broker stops advertising ``session_events``, the plain
+    pattern is subscribed before the session pattern is withdrawn: an event
+    of the session between any two frames still reaches the subscriber."""
+    from unittest.mock import MagicMock
+    from radical.orbit.broker_events import EventRouter
+
+    rt = _topo_runtime()
+    rt._on_topology(_topo_msg())
+    router = EventRouter({}, lambda *a: None, MagicMock(), 64, lambda: None)
+    router.add_endpoint('consumer')
+    cb = lambda *a: None                              # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                         session='sid-a')
+
+    def _apply_each_and_probe(frames):
+        for kind, pats in frames:
+            router.update_subscription('consumer', {'patterns': pats},
+                                       kind == 'subscribe')
+            before = len(router._out['consumer'].buf)
+            router.ingest('ep', {'kind': 'event', 'plugin': 'rh',
+                                 'topic': 't', 'session': 'sid-a',
+                                 'data': {}})
+            assert len(router._out['consumer'].buf) == before + 1, kind
+
+    _apply_each_and_probe(_emitted(rt))
+    rt._on_topology(_topo_msg(broker_caps=False))     # downgrade
+    frames = _emitted(rt)
+    assert frames == [('subscribe', [_PLAIN]), ('unsubscribe', [_SID_A])]
+    _apply_each_and_probe(frames)
+
+
+def test_rescope_callback_validates_before_changing_state():
+    """A new session the broker could not parse raises before the
+    registration moves: the old scope and its pattern stay."""
+    rt = _topo_runtime()
+    rt._on_topology(_topo_msg())
+    cb = lambda *a: None                              # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                         session='sid-a')
+    _emitted(rt)
+    with pytest.raises(ValueError):
+        rt.rescope_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                            session='sid-a', new_session=['bad'])
+    assert rt._callbacks[('ep', 'rh', None)] == [(cb, False, 'sid-a')]
+    assert _emitted(rt) == [] and rt._wire_count == Counter(
+        {('ep', 'rh', None, 'sid-a'): 1})
+
+
+def test_empty_session_is_none():
+    """An empty session is no session: a callback registered with ``''``
+    is unscoped (plain pattern), and an event with ``''`` is session-less
+    for the local filter."""
+    rt = _topo_runtime()
+    rt._on_topology(_topo_msg())
+    cb = lambda *a: None                              # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                         session='')
+    assert rt._callbacks[('ep', 'rh', None)] == [(cb, False, None)]
+    assert _emitted(rt) == [('subscribe', [_PLAIN])]
+    scoped = lambda *a: None                          # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=scoped,
+                         session='sid-a')
+    rt._on_event(_ev(''))
+    assert [rt._cb._q.get_nowait()[0] for _ in range(2)] == [cb, scoped]
+    rt.unregister_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                           session='')
+    assert rt._callbacks[('ep', 'rh', None)] == [(scoped, False, 'sid-a')]
+
+
+def test_meta_session_normalised():
+    """with_meta carries the normalised session: an empty one is None."""
+    rt = _topo_runtime()
+    cb = lambda *a: None                              # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                         with_meta=True)
+    rt._on_event(_ev(''))
+    rt._on_event(_ev('sid-a'))
+    metas = [rt._cb._q.get_nowait()[1][-1]['session'] for _ in range(2)]
+    assert metas == [None, 'sid-a']
+
+
+def test_malformed_pattern_never_sent():
+    """An argument the broker could not parse as a pattern raises before
+    any state changes: nothing registered, nothing sent."""
+    rt = _topo_runtime()
+    cb = lambda *a: None                              # noqa: E731
+    with pytest.raises(ValueError):
+        rt.register_callback(endpoint_id=7, plugin_name='rh', callback=cb)
+    with pytest.raises(ValueError):
+        rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                             session=['not', 'a', 'sid'])
+    with pytest.raises(ValueError):
+        rt.hold_subscription('ep', {'bad': 1})
+    assert rt._callbacks == {} and not rt._wire_count and not rt._held
+    assert _emitted(rt) == []
+
+
+def test_topology_hides_reserved_plugin_keys():
+    """The broker's reserved capability key steers routing but never shows
+    in the runtime's topology (listings, callbacks, served plugins)."""
+    from radical.orbit import protocol
+    rt  = _topo_runtime()
+    got = []
+    rt._topology_callbacks = [got.append]
+    rt._cb.submit = lambda fn, *a: fn(*a)
+    rt._on_topology(_topo_msg())
+    assert rt._broker_routes
+    assert list(rt.topology()['broker']['plugins']) == ['sysinfo']
+    assert protocol.BROKER_CAPS not in got[0]['broker']['plugins']
+
+
+def test_no_subscription_frames_while_disconnected():
+    """While the transport is down, registry changes queue no subscribe /
+    unsubscribe (no stale session pattern for the next broker); the
+    reconnect's resync sends exactly the v1 set, the topology re-scopes."""
+    rt = _topo_runtime()
+    rt._on_topology(_topo_msg(), gen=rt._conn_gen)
+    a, b = (lambda *x: None), (lambda *x: None)       # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=a,
+                         session='sid-a')
+    _emitted(rt)
+    rt._subs_down()                                   # connection lost
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=b,
+                         session='sid-b')
+    rt.rescope_callback(endpoint_id='ep', plugin_name='rh', callback=a,
+                        session='sid-a', new_session='sid-c')
+    rt.hold_subscription('ep', 'rh')
+    rt.release_subscription('ep', 'rh')
+    assert _emitted(rt) == []
+
+    rt._resync_subscriptions()                        # reconnected
+    assert _emitted(rt) == [('subscribe', [_PLAIN])]
+    rt._on_topology(_topo_msg(), gen=rt._conn_gen)
+    assert _emitted(rt) == [
+        ('subscribe', [dict(_PLAIN, session='sid-c'),
+                       dict(_PLAIN, session='sid-b')]),
+        ('unsubscribe', [_PLAIN])]
+
+
+def test_stale_topology_does_not_rescope_after_resync():
+    """A topology frame of the previous connection, processed after the
+    reconnect's resync, does not turn session routing back on."""
+    rt = _topo_runtime()
+    rt._on_topology(_topo_msg(), gen=rt._conn_gen)
+    cb = lambda *a: None                              # noqa: E731
+    rt.register_callback(endpoint_id='ep', plugin_name='rh', callback=cb,
+                         session='sid-a')
+    old_gen = rt._conn_gen
+    rt._resync_subscriptions()                        # fresh reconnect
+    _emitted(rt)
+    rt._on_topology(_topo_msg(), gen=old_gen)         # stale frame
+    assert _emitted(rt) == [] and not rt._broker_routes
+    rt._on_topology(_topo_msg(), gen=rt._conn_gen)    # the new broker's
+    assert _emitted(rt) == [('subscribe', [_SID_A]),
+                            ('unsubscribe', [_PLAIN])]
+
+
+# ---------------------------------------------------------------------------
+
+
 # ---------------------------------------------------------------------------
 # item 4: with_meta delivers broker-stamped seq matching what replay retains
 # ---------------------------------------------------------------------------
@@ -856,3 +1374,172 @@ def test_tls_pin_mismatch_is_fatal_and_actionable(self_signed, tmp_path,
         rt.stop()
         httpd.shutdown()
         httpd.server_close()
+
+
+# ---------------------------------------------------------------------------
+# frame cap: oversized requests / responses fail fast, events stay lenient
+# ---------------------------------------------------------------------------
+
+def test_call_oversized_request_is_413_fast(harness):
+    make_broker, make_runtime = harness
+    srv = make_broker()
+    a = make_runtime(srv.url, name='epA', plugins=['echo_rt'])
+    assert a.wait_registered(timeout=5.0)
+    b = make_runtime(srv.url, name='epB', frame_cap=64 * 1024)
+
+    t0   = time.time()
+    resp = b.call('epA', 'POST', '/echo_rt/echo/x', body=b'x' * 128 * 1024)
+    assert time.time() - t0 < 1.0
+    assert resp.status_code == 413
+    assert 'exceeds cap 65536' in resp.json()['detail']
+    assert b._pending == {}
+
+
+def test_call_transport_down_raises_connection_error_fast(harness):
+    """A frame that cannot be queued -- no transport, or its loop closed --
+    fails at once as a ConnectionError (retryable like a lost connection),
+    and leaves no pending call behind."""
+    import asyncio as _asyncio
+    make_broker, make_runtime = harness
+    srv = make_broker()
+    b = make_runtime(srv.url, name='epB')
+    outbox, loop = b._outbox, b._transport_loop
+    closed = _asyncio.new_event_loop()
+    closed.close()
+    try:
+        for attr, val in (('_outbox', None), ('_transport_loop', closed)):
+            setattr(b, attr, val)
+            t0 = time.time()
+            with pytest.raises(ConnectionError, match='not up'):
+                b.call('broker', 'GET', '/nope', timeout=30.0)
+            assert time.time() - t0 < 1.0
+            assert b._pending == {}
+            b._outbox, b._transport_loop = outbox, loop
+    finally:
+        b._outbox, b._transport_loop = outbox, loop
+    assert b.call('broker', 'GET', '/nope').status_code in (404, 503)
+
+
+def test_gateway_body_too_large_for_the_frame_is_413(harness):
+    """A body the gateway reads (up to FRAME_CAP) but that no frame can
+    carry with its envelope is a 413 with detail, not a bare 500."""
+    import httpx
+    from radical.orbit import protocol
+    make_broker, make_runtime = harness
+    srv = make_broker()
+    a = make_runtime(srv.url, name='epA', plugins=['echo_rt'])
+    assert a.wait_registered(timeout=5.0)
+    with httpx.Client(timeout=30.0) as c:
+        r = c.post('%s/epA/echo_rt/echo/x' % srv.url,
+                   content=b'x' * (protocol.FRAME_CAP - 64))
+    assert r.status_code == 413, r.text
+    assert 'too large' in r.json()['detail']
+
+
+def test_served_oversized_response_is_500_fast(harness):
+    make_broker, make_runtime = harness
+    srv = make_broker()
+    a = make_runtime(srv.url, name='epA', plugins=['echo_rt'],
+                     frame_cap=64 * 1024)
+    assert a.wait_registered(timeout=5.0)
+    b = make_runtime(srv.url, name='epB')
+    assert _wait_topology(b, 'epA', 'echo_rt', timeout=5.0)
+
+    t0   = time.time()
+    resp = b.call('epA', 'GET', '/echo_rt/big/200000', timeout=30.0)
+    assert time.time() - t0 < 1.0
+    assert resp.status_code == 500
+    assert 'response not sent' in resp.json()['detail']
+    assert b.call('epA', 'GET', '/echo_rt/big/10').status_code == 200
+
+
+def test_emit_oversized_event_stays_lenient(harness):
+    """Event publish (``_emit``) is reached from plugin threads: an oversized
+    event is logged and dropped, never raised."""
+    from radical.orbit import protocol
+    make_broker, make_runtime = harness
+    srv = make_broker()
+    a = make_runtime(srv.url, name='epA', frame_cap=64 * 1024)
+    a._emit(protocol.Event(src='epA', plugin='p', topic='t',
+                           data={'x': 'y' * 128 * 1024}))   # must not raise
+
+
+# ── stop: plugin shutdown; terminate ───────────────────────────────────────
+
+class _ShutdownPlugin:
+
+    def __init__(self, name, delay=0.0, fail=False):
+        self.instance_name = name
+        self._cleanup_task = None
+        self.delay         = delay
+        self.fail          = fail
+        self.done          = False
+        self.shut          = False
+
+    async def on_host_stop(self):
+        await asyncio.sleep(self.delay)
+        if self.fail:
+            raise RuntimeError('boom')
+        self.done = True
+
+    async def shutdown(self):           # ends sessions: not for stop()
+        self.shut = True
+
+
+def _unstarted_runtime():
+    """Just the state _work_teardown / _on_control touch (no cert lookup,
+    no transport)."""
+    from radical.orbit.runtime import EndpointRuntime
+    rt = EndpointRuntime.__new__(EndpointRuntime)
+    rt._plugins     = {}
+    rt._stopping    = False
+    rt._terminated  = False
+    rt._transport_loop = None
+    return rt
+
+
+def test_work_teardown_releases_plugins(monkeypatch):
+    import radical.orbit.runtime as rtm
+    monkeypatch.setattr(rtm, '_PLUGIN_SHUTDOWN', 0.5)
+    rt   = _unstarted_runtime()
+    ok   = _ShutdownPlugin('ok', delay=0.3)
+    bad  = _ShutdownPlugin('bad', fail=True)
+    slow = _ShutdownPlugin('slow', delay=5.0)
+    rt._plugins = {'ok': ok, 'bad': bad, 'slow': slow}
+
+    async def _run():
+        slow._cleanup_task = asyncio.ensure_future(asyncio.sleep(60))
+        t0 = time.time()
+        await rt._work_teardown()
+        return time.time() - t0, slow._cleanup_task
+
+    elapsed, task = asyncio.run(_run())
+    assert ok.done                  # not cut short by the slow one
+    assert not slow.done
+    assert not any(p.shut for p in (ok, bad, slow))
+    assert elapsed < 2.0
+    assert task.cancelled()
+
+
+def test_control_terminate_marks_terminated():
+    from radical.orbit import protocol
+    rt = _unstarted_runtime()
+    assert not rt.terminated
+    rt._on_control(protocol.Control(src='broker', op='error'))
+    assert not rt.terminated
+    rt._on_control(protocol.Control(src='broker', op='terminate'))
+    assert rt.terminated
+
+
+def test_work_teardown_skips_objects_without_hook(caplog):
+    """A served object that does not subclass Plugin has no on_host_stop:
+    skipped, not logged as a failure."""
+    class _Bare:
+        instance_name = 'bare'
+        _cleanup_task = None
+
+    rt = _unstarted_runtime()
+    rt._plugins = {'bare': _Bare()}
+    with caplog.at_level(logging.WARNING, logger='radical.orbit'):
+        asyncio.run(rt._work_teardown())
+    assert 'on_host_stop' not in caplog.text

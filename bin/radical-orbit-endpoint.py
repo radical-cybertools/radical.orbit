@@ -42,8 +42,8 @@ def main():
                              "the role-specific default set).  Special "
                              "tokens: 'default' (role's default set), "
                              "'all' (every registered plugin).  Wildcards "
-                             "allowed: 'iri*'.  Prefix matching supported: "
-                             "'sys'->sysinfo.  Combine, e.g.: '-p default,rose'.")
+                             "allowed: 'iri*'; otherwise names must match "
+                             "exactly.  Combine, e.g.: '-p default,rose'.")
     parser.add_argument("--log-level", "-l",
                         default=(os.environ.get("RADICAL_ORBIT_LOG_LVL")
                                  or os.environ.get("RADICAL_LOG_LVL") or "INFO"),
@@ -79,7 +79,8 @@ def main():
 
     plugins = [t.strip() for t in args.plugins.split(',') if t.strip()]
 
-    # EndpointRuntime resolves URL + cert via radical.orbit.utils (CLI > env > file).
+    # EndpointRuntime resolves URL + cert via radical.orbit.utils (CLI > env,
+    # and > file for the cert).
     runtime = EndpointRuntime(broker_url=args.url,
                               cert       =args.cert,
                               name       =endpoint_name,
@@ -97,6 +98,14 @@ def main():
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, signal_handler)
 
+    # the endpoint wrapper forwards stop signals to this PID (not to a
+    # launcher such as dragon); written once the handlers are in place
+    pidfile = os.environ.get('RADICAL_ORBIT_ENDPOINT_PIDFILE')
+    if pidfile:
+        with open(pidfile + '.tmp', 'w') as f:
+            f.write(f'{os.getpid()}\n')
+        os.replace(pidfile + '.tmp', pidfile)
+
     log.info("Starting ORBIT endpoint (%s)", runtime.broker_url)
 
     try:
@@ -105,6 +114,9 @@ def main():
         # e.g. the broker restarted with a new token and the reconnect is
         # rejected.  Sitting silently would burn the job's walltime.
         while not stop.wait(timeout=5):
+            if runtime.terminated:
+                log.info("Terminated by the broker")
+                break
             if runtime.fatal:
                 reason = runtime.fatal_reason or 'transport failed fatally'
                 log.error("Endpoint giving up: %s", reason)
@@ -120,6 +132,10 @@ def main():
         log.info("Endpoint stopping")
         runtime.stop()
         log.info("Endpoint stopped")
+        if pidfile:
+            try:    os.unlink(pidfile)
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

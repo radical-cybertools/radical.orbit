@@ -17,6 +17,7 @@ from .plugin_base import Plugin
 from .plugin_session_base import PluginSession
 from .client import PluginClient
 from .errors import http_exception
+from . import utils
 
 log = logging.getLogger("radical.orbit")
 
@@ -30,13 +31,32 @@ class StagingSession(PluginSession):
 
     # Allowed base directories for file operations (resolved via realpath).
     # All requested paths must reside under one of these.
-    _ALLOWED_BASES = [
-        os.path.realpath(os.path.expanduser('~')),
-        os.path.realpath('/tmp'),
-    ]
+    # Override hook (``None``: ``~`` and ``/tmp``, resolved per session --
+    # :func:`utils.allowed_bases`).
+    _ALLOWED_BASES = None
+
+    # Env var naming this endpoint's scratch tree.  A task-dispatcher pilot
+    # is started with it set to its pool member's ``scratch_base``
+    # (``_build_pilot_env``), which on a real machine is a site path like
+    # ``/pscratch/...`` -- outside both static bases above.  Without this
+    # the dispatcher's own input placement to a non-shared member (a ``put``
+    # of ``<scratch_base>/<task_id>/<file>``) is refused by this very
+    # plugin.  Resolved per session, not at import, so a test or an
+    # operator can set it after the module loads.
+    _SCRATCH_ENV = 'RADICAL_ORBIT_SCRATCH_BASE'
 
     def __init__(self, sid: str):
         super().__init__(sid)
+        self._allowed_bases = list(self._ALLOWED_BASES
+                                   if self._ALLOWED_BASES is not None
+                                   else utils.allowed_bases())
+        scratch = os.environ.get(self._SCRATCH_ENV)
+        if scratch:
+            base = os.path.realpath(os.path.expanduser(scratch))
+            if base not in self._allowed_bases:
+                self._allowed_bases.append(base)
+                log.info('[staging] allowing scratch base %s (%s)',
+                         base, self._SCRATCH_ENV)
 
     def _validate_path(self, path: str) -> str:
         """Validate that path is absolute (or starts with ~) and within an
@@ -51,7 +71,7 @@ class StagingSession(PluginSession):
         if not os.path.isabs(path):
             raise ValueError(f"Path must be absolute (or use ~): {path}")
         resolved = os.path.realpath(path)
-        for base in self._ALLOWED_BASES:
+        for base in self._allowed_bases:
             if resolved == base or resolved.startswith(base + os.sep):
                 return resolved
         raise ValueError(
@@ -357,6 +377,7 @@ class PluginStaging(Plugin):
     """
 
     plugin_name   = "staging"
+    default_roles = ('broker', 'login', 'compute', 'standalone')
     session_class = StagingSession
     client_class  = StagingClient
     version       = '0.0.1'
@@ -397,7 +418,10 @@ class PluginStaging(Plugin):
 
         if not filename:
             raise HTTPException(status_code=400, detail="Missing 'filename'")
-        if not content_b64:
+        # an empty file is a legitimate put (the task dispatcher creates a
+        # task's cwd on a non-shared member by putting a marker file):
+        # only an *absent* content field is an error
+        if content_b64 is None:
             raise HTTPException(status_code=400, detail="Missing 'content'")
 
         session = self._sessions.get(sid)
