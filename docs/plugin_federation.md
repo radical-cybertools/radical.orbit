@@ -742,12 +742,10 @@ miss, so **restart the broker after editing the module**.
 
 ## Known limitations
 
-- **The psij executor is detected on the broker host**
-  (`detect_batch_system().psij_executor` in the dispatcher's
-  `_do_pilot_submit`), not on the endpoint that runs the pilot. Correct for
-  a co-located broker and for `allocation` mode; a `login`-mode resource on
-  a Slurm cluster reached from a non-Slurm broker host will submit with the
-  wrong executor.
+- **Endpoints must be upgraded with the broker.** The dispatcher submits
+  pilots with psij executor `auto`, which the member's endpoint resolves to
+  its own batch system; an endpoint whose psij plugin predates `auto` fails
+  the submit.
 - **A class is declared, not reserved.** `fed-gpu` means "every member here
   declares GPUs", not "a GPU is held exclusively for your task": pilot
   capacity is task-count based and nothing reserves a device, so two

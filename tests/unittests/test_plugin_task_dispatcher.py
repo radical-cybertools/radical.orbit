@@ -736,6 +736,31 @@ class TestPilotSubmitTransport:
         assert psij_mock.submit_tunneled.call_args.args[2] == 'none'
         assert record.psij_job_id == 'jid'
 
+    def test_submit_leaves_the_executor_to_the_psij_endpoint(self, tmp_path):
+        '''The dispatcher may run on a broker outside the facility, where no
+        batch system is visible: the executor is resolved by the psij
+        endpoint (``auto``), never by the broker's own detection.'''
+        _, plugin = _make_plugin(tmp_path)
+        plugin._materialise_pool('A', _make_pool_cfg())
+        ps = _pool(plugin, 'A', 'cpu')
+        member = ps.config.primary_member()
+        size = member.pilot_sizes[member.default_size]
+        record = PilotRecord(
+            pid='p.b', pool='cpu', owning_sid='A',
+            size_key=member.default_size,
+            rhapsody_backend=size.rhapsody_backend, state=PILOT_PENDING,
+            endpoint_name=member.endpoint_name)
+        ps.pilots[record.pid] = record
+        psij_mock = MagicMock()
+        psij_mock.submit_tunneled = MagicMock(return_value={'job_id': 'jid'})
+        with patch.object(plugin, '_get_psij_client',
+                          new=AsyncMock(return_value=psij_mock)), \
+             patch('radical.orbit.batch_system.detect_batch_system') as bs:
+            bs.return_value.psij_executor = 'local'   # the broker's view
+            asyncio.run(plugin._do_pilot_submit(ps, record, size, member))
+        assert psij_mock.submit_tunneled.call_args.args[1] == 'auto'
+        bs.assert_not_called()
+
     def test_cancel_during_submit_cancels_the_new_job(self, tmp_path):
         """A pilot cancelled while submit_tunneled is in flight (no job id
         yet, so it is only marked FAILED) must not be resurrected when the

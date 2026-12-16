@@ -266,6 +266,18 @@ class PSIJSession(PluginSession):
         '''
         try:
 
+            # ``auto``: the batch system of the host this session runs on --
+            # the submitting endpoint knows its scheduler, its caller (e.g.
+            # a task dispatcher on a broker outside the facility) may not
+            backend = batch_system.detect_batch_system()
+            if executor_name == 'auto':
+                executor_name = backend.psij_executor
+                queue = (job_spec_dict.get('attributes')
+                         or {}).get('queue_name')
+                if executor_name == 'local' and queue:
+                    log.warning("[psij] no batch system detected on this "
+                                "host: job for queue %r runs locally", queue)
+
             spec = psij.JobSpec()
             executable = job_spec_dict.get('executable')
             arguments  = job_spec_dict.get('arguments')
@@ -301,7 +313,6 @@ class PSIJSession(PluginSession):
             # filesystems= on every submission, which the UI / Python API
             # users are not expected to know.  Only applied when the
             # chosen executor matches the detected backend.
-            backend = batch_system.detect_batch_system()
             defaults = (backend.default_custom_attributes()
                         if backend.psij_executor == executor_name else {})
             caller_ca = dict(job_spec_dict.get('custom_attributes') or {})
@@ -768,6 +779,8 @@ class PSIJClient(PluginClient):
             job_spec: PsiJ job specification dict.  ``arguments`` must
                       include ``-n <endpoint_name>``.
             executor: PsiJ executor name (default: ``"local"``).
+                      ``"auto"``: that of the batch system the endpoint
+                      detects (``"local"`` if none).
             tunnel:   SSH tunnel mode for the child's broker connection.
                       One of:
 
