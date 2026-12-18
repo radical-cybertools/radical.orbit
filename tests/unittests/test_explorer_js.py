@@ -398,7 +398,7 @@ def test_fed_paused_member_says_until_when(render_resources):
     assert "paused until" in html
 
 
-# ── federation.js: the pilot-row layout (Orbit 122 / ATOMIC 09) ────────────
+# ── federation.js: the pilot-row layout (plan 122) ─────────────────────────
 
 def test_fed_table_has_the_two_column_sets(render_resources):
     html = render_resources([_fed_resource([_fed_member()])])

@@ -688,7 +688,7 @@ def test_broker_cert_path_travels_only_to_shared_members(
 
     fed = _Fed(harness, [_member('m_shared', ['x']),
                          _member('m_remote', ['y'], shared_fs=False,
-                                 scratch_base='/pscratch/u/atomic')],
+                                 scratch_base='/pscratch/u/fed')],
                tmp_path)
 
     _FakePsij.submitted.clear()
@@ -704,7 +704,7 @@ def test_broker_cert_path_travels_only_to_shared_members(
     assert envs['m_shared']['RADICAL_ORBIT_BROKER_CERT'] \
         == '/home/broker/.radical/orbit/broker_cert.pem'
     assert 'RADICAL_ORBIT_BROKER_CERT' not in envs['m_remote']
-    assert envs['m_remote']['RADICAL_ORBIT_SCRATCH_BASE'] == '/pscratch/u/atomic'
+    assert envs['m_remote']['RADICAL_ORBIT_SCRATCH_BASE'] == '/pscratch/u/fed'
 
 
 def test_pilots_inherit_the_keepalive_deadline(harness, tmp_path, monkeypatch):
@@ -713,7 +713,7 @@ def test_pilots_inherit_the_keepalive_deadline(harness, tmp_path, monkeypatch):
     monkeypatch.setenv('RADICAL_ORBIT_PING_TIMEOUT', '20')
     monkeypatch.setenv('RADICAL_ORBIT_SCRATCH_BASE', str(tmp_path))
     fed = _Fed(harness, [_member('m_remote', ['y'], shared_fs=False,
-                                 scratch_base='/pscratch/u/atomic')],
+                                 scratch_base='/pscratch/u/fed')],
                tmp_path)
     _FakePsij.submitted.clear()
     pid = fed.on_loop(
