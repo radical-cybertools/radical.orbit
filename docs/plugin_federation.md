@@ -136,8 +136,7 @@ when it holds none. It is never negative.
 
 Wire names are **added, never renamed**: `member`, `pool_name`,
 `walltime_sec`, `attributes.mem_gb_per_node` and `usage.*` mean exactly what
-they did, because `federation.js`, ATOMIC's `atomic_campaign.js` and
-`smoke.py` read them.
+they did, because `federation.js` and external clients read them.
 
 **The resource-level view is an aggregate.** `capabilities.cores` = Σ
 `nodes × cpus_per_node`, `capabilities.gpus` = Σ `nodes × gpus_per_node`,

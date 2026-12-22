@@ -345,7 +345,7 @@ so a GPU pilot on two different clusters can live in the same pool:
                                 "gpus_per_node": 4, "walltime_sec": 1800,
                                 "rhapsody_backend": "concurrent"}},
     "default_size": "default", "min_pilots": 0, "max_pilots": 2,
-    "scratch_base": "/pscratch/…/atomic", "shared_fs": false,
+    "scratch_base": "/pscratch/…/fed", "shared_fs": false,
     "attributes": {"site": "NERSC", "software": ["lammps", "pytorch"],
                    "mem_gb_per_node": 256},
     "budget": {"node_hours": 40.0}}]}

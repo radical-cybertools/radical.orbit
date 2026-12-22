@@ -260,8 +260,8 @@ class TestValidators:
 
     def test_an_unshared_scratch_is_kept_exactly_as_declared(self):
         # the path lives on another host: neither expanded nor resolved here
-        for path in ('/pscratch/sd/m/x/atomic-demo', '~/atomic-demo',
-                     '/ccsopen/home/x/tmp/atomic-demo/odo'):
+        for path in ('/pscratch/sd/m/x/fed-demo', '~/fed-demo',
+                     '/ccsopen/home/x/tmp/fed-demo/odo'):
             assert validate_scratch_for_host(path, shared=False) == path
 
     def test_an_unshared_scratch_must_still_be_absolute(self):

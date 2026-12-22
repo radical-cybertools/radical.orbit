@@ -14,7 +14,7 @@
 | 2 (Mar) | Scaling               | Multi-endpoint, multi-client, monitoring               |
 | 3 (Apr) | Framework             | Plugin base class, developer tools, Lucid refactor |
 | 4 (May) | Core Plugins          | Lucid refinement, Rhapsody implementation          |
-| 5 (Jun) | Additional Plugins    | XGFabric, ATOMIC, ROSE plugins                     |
+| 5 (Jun) | Additional Plugins    | XGFabric, ROSE plugins                             |
 | 6 (Jul) | Advanced & Production | MCP integration, AMSC evaluation, hardening        |
 
 ---
@@ -105,13 +105,10 @@
 
 ---
 
-## Month 5: Additional Plugins - XGFabric, ATOMIC, ROSE (June 2026)
+## Month 5: Additional Plugins - XGFabric, ROSE (June 2026)
 
 ### XGFabric Plugin (28h)
 - API spec (endpoints, models, auth) (8h), implementation (backend integration, error handling) (14h), testing & docs (6h)
-
-### ATOMIC Plugin (28h)
-- API spec (8h), implementation (14h), testing & docs (6h)
 
 ### ROSE Plugin (28h)
 - API spec (8h), implementation (14h), testing & docs (6h)

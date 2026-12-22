@@ -2860,8 +2860,8 @@ class TestPilotPayload:
         return client.get(f'{plugin.namespace}/resource/default/{name}').json()
 
     def test_the_names_every_consumer_reads_are_untouched(self, tmp_path):
-        """`federation.js`, ATOMIC's campaign UI and `smoke.py` read
-        `member` and `pool_name`; the new fields ride beside them."""
+        """`federation.js` and external clients read `member` and
+        `pool_name`; the new fields ride beside them."""
         client, plugin, _ = _joinable(tmp_path)
         _join(client, plugin, _members_body())
         m = self._read(client, plugin)['members'][0]
@@ -3287,7 +3287,7 @@ class TestMemberScratchContainment:
 
 # a scratch tree on the resource's own host: absolute, and deliberately
 # nowhere near the broker's ``~`` or ``/tmp``
-_REMOTE_SCRATCH = '/pscratch/sd/m/x/atomic-demo'
+_REMOTE_SCRATCH = '/pscratch/sd/m/x/fed-demo'
 
 
 class TestUnsharedScratch:
